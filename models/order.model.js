@@ -162,7 +162,15 @@ const OrderSchema = new Schema(
 
     pickup: {
       date: String,
-      time: String
+      time: String,
+      isCustomSlot: {
+        type: Boolean,
+        default: false,
+      },
+      customTime: {
+        type: String,
+        default: "",
+      },
     },
 
     address: {
@@ -234,6 +242,11 @@ deliveryFee: {
 },
 
 handlingFee: {
+  type: Number,
+  default: 0,
+},
+
+customSlotFee: {
   type: Number,
   default: 0,
 },

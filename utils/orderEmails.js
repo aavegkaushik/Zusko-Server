@@ -54,6 +54,8 @@ export const generateOrderPlacedEmail = (order) => {
 
         <tr>
           <td>
+            ${order.pickup?.date ? `<p><strong>Pickup Schedule:</strong> ${order.pickup.date}${order.pickup.time ? ` (${order.pickup.time})` : ""}</p>` : ""}
+            ${order.customSlotFee > 0 ? `<p><strong>Custom Time Slot Fee:</strong> ₹${order.customSlotFee}</p>` : ""}
             <p>
               <strong>Total:</strong>
               ₹${order.total}

@@ -35,6 +35,31 @@ const getUserOrderCriteria = (user) => {
   return { customerId: user._id };
 };
 
+// Parse HH:MM (24h) or "H:MM AM/PM" exact pickup time into total minutes from midnight
+const parseExactTimeMinutes = (timeStr) => {
+  if (!timeStr) return null;
+  const trimmed = String(timeStr).trim();
+
+  const match24 = trimmed.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  if (match24) {
+    return Number(match24[1]) * 60 + Number(match24[2]);
+  }
+
+  const match12 = trimmed.match(/(\d{1,2}):([0-5]\d)\s*(AM|PM)/i);
+  if (match12) {
+    let hour = Number(match12[1]);
+    const minute = Number(match12[2]);
+    const period = match12[3].toUpperCase();
+    if (hour >= 1 && hour <= 12) {
+      if (period === "PM" && hour !== 12) hour += 12;
+      if (period === "AM" && hour === 12) hour = 0;
+      return hour * 60 + minute;
+    }
+  }
+
+  return null;
+};
+
 // Validate that pickup slot is in the future and time slot has not elapsed
 export const validatePickupSlot = (pickup) => {
   if (!pickup || typeof pickup !== "object") {
@@ -63,7 +88,33 @@ export const validatePickupSlot = (pickup) => {
     return { valid: false, message: "Pickup date cannot be in the past" };
   }
 
-  // 2. If pickup date is today in IST, validate that the time slot has not elapsed
+  // 2. Validate custom exact-time pickup slot
+  if (pickup.isCustomSlot) {
+    const parsedMinutes = parseExactTimeMinutes(pickup.customTime || time);
+    if (parsedMinutes === null) {
+      return {
+        valid: false,
+        message: "Please select a valid exact pickup time for your custom slot.",
+      };
+    }
+
+    if (normalizedPickupDate === istTodayStr) {
+      const currentTotalMinutesIST =
+        istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+
+      if (parsedMinutes <= currentTotalMinutesIST) {
+        return {
+          valid: false,
+          message:
+            "The selected custom pickup time for today has already passed. Please choose an upcoming time.",
+        };
+      }
+    }
+
+    return { valid: true };
+  }
+
+  // 3. If pickup date is today in IST, validate that standard time slot has not elapsed
   if (normalizedPickupDate === istTodayStr) {
     const currentHourIST = istNow.getUTCHours(); // Hours 0-23 in IST
 
@@ -257,6 +308,7 @@ export const getOrderTracking = async (req, res) => {
       originalTotal: order.originalTotal || 0,
       promotionalDiscount: order.promotionalDiscount || 0,
       handlingFee: order.handlingFee || 0,
+      customSlotFee: order.customSlotFee || 0,
       deliveryFee: order.deliveryFee || 0,
       discount: order.discount || 0,
       coupon: order.coupon || null,
@@ -900,6 +952,13 @@ export const createOrder = async (req, res) => {
       discountedSubtotal > 0 ? 15 : 0;
 
     // =======================================================
+    // CUSTOM PICKUP SLOT FEE (₹99)
+    // =======================================================
+    const isCustomSlot = Boolean(pickup?.isCustomSlot);
+    const customSlotFee =
+      isCustomSlot && discountedSubtotal > 0 ? 99 : 0;
+
+    // =======================================================
     // COUPON VALIDATION & STACKING PREVENTION
     // =======================================================
     let discount = 0;
@@ -983,7 +1042,8 @@ export const createOrder = async (req, res) => {
           (
             discountedSubtotal +
             serverDeliveryFee +
-            handlingFee -
+            handlingFee +
+            customSlotFee -
             discount
           ) * 100
         ) / 100,
@@ -1010,6 +1070,7 @@ export const createOrder = async (req, res) => {
           promotionalDiscount,
           deliveryFee: serverDeliveryFee,
           handlingFee,
+          customSlotFee,
           discount,
         });
       }
@@ -1188,6 +1249,8 @@ export const createOrder = async (req, res) => {
 
         handlingFee,
 
+        customSlotFee,
+
         deliveryFee:
           serverDeliveryFee,
 
@@ -1228,7 +1291,12 @@ export const createOrder = async (req, res) => {
           deliveryRatePerKm,
         },
 
-        pickup,
+        pickup: {
+          date: pickup.date,
+          time: pickup.time,
+          isCustomSlot,
+          customTime: isCustomSlot ? String(pickup.customTime || "") : "",
+        },
 
         payment: {
           method:

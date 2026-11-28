@@ -40,7 +40,7 @@ export const sendTelegramAlert = async (orderOrMessage) => {
 📞 Phone: ${order.customerPhone || "N/A"}
 🤝 Pickup Contact: ${order.pickupContact?.name || "N/A"}
 📱 Pickup Mobile: ${order.pickupContact?.phone || "N/A"}
-💰 Order Total: ₹${order.total || 0}
+💰 Order Total: ₹${order.total || 0}${order.customSlotFee > 0 ? `\n⏰ Custom Slot Charge: ₹${order.customSlotFee}` : ""}
 🧺 ITEMS
 ${itemsText}
 
