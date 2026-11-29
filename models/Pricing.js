@@ -10,6 +10,7 @@ const PricingSchema = new mongoose.Schema(
         "Wash & Iron",
         "Dry Clean",
         "Steam Iron",
+        "Regular Iron",
         "Commercial Laundry",
       ],
       trim: true,
