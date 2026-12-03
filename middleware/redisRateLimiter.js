@@ -1,9 +1,9 @@
-import redisClient, { isRedisReady } from "../config/redis.js";
 import logger from "../utils/logger.js";
-import { isCloudflareWorker } from "../utils/runtime.js";
+import { getDOSql, isCloudflareWorker } from "../utils/runtime.js";
 
-// In-memory fallback map for when Redis is unavailable
+// In-memory fallback map for Node.js tests / non-DO runtimes
 const memoryFallbackStore = new Map();
+let rlWriteCounter = 0;
 
 function sweepExpiredMemoryKeys(now = Date.now()) {
   for (const [key, record] of memoryFallbackStore.entries()) {
@@ -29,14 +29,39 @@ const resolveClientIp = (req) => {
   return req.ip || "global";
 };
 
+function incrementDurableRateLimit(sql, key, windowSeconds) {
+  const now = Date.now();
+  const windowMs = Math.max(1, Number(windowSeconds)) * 1000;
+  const rows = [
+    ...sql.exec("SELECT count, reset_at FROM rate_limits WHERE rl_key = ?", key),
+  ];
+
+  let count = 1;
+  let resetAt = now + windowMs;
+
+  if (!rows.length || Number(rows[0].reset_at) <= now) {
+    sql.exec(
+      "INSERT OR REPLACE INTO rate_limits (rl_key, count, reset_at) VALUES (?, 1, ?)",
+      key,
+      resetAt
+    );
+  } else {
+    count = Number(rows[0].count || 0) + 1;
+    resetAt = Number(rows[0].reset_at);
+    sql.exec("UPDATE rate_limits SET count = ? WHERE rl_key = ?", count, key);
+  }
+
+  rlWriteCounter += 1;
+  if (rlWriteCounter % 50 === 0) {
+    sql.exec("DELETE FROM rate_limits WHERE reset_at <= ?", now);
+  }
+
+  return { count, resetAt };
+}
+
 /**
- * Creates a rate limiter middleware backed by Redis, with in-memory fallback.
- * @param {Object} options
- * @param {string} options.prefix - Redis key prefix
- * @param {number} options.windowSeconds - Window duration in seconds
- * @param {number} options.max - Maximum allowed requests in window
- * @param {string} options.message - Error message returned on 429
- * @param {Function} [options.keyGenerator] - Custom key extraction from req
+ * Creates a distributed rate limiter middleware backed by Durable Object SQLite
+ * inside Cloudflare Workers, with an in-memory fallback for Node/test runtimes.
  */
 export const createRedisRateLimiter = ({
   prefix = "ratelimit",
@@ -49,37 +74,24 @@ export const createRedisRateLimiter = ({
     try {
       const identifier = keyGenerator(req);
       const key = `${prefix}:${identifier}`;
+      const sql = getDOSql();
 
-      if (isRedisReady() && redisClient) {
-        // Atomic pipeline: INCR and EXPIRE if new
-        const multi = redisClient.multi();
-        multi.incr(key);
-        multi.ttl(key);
-        const results = await multi.exec();
-
-        const count = results[0][1];
-        const ttl = results[1][1];
-
-        // If key has no TTL (first increment), set expiry
-        if (ttl === -1) {
-          await redisClient.expire(key, windowSeconds);
-        }
-
+      if (sql) {
+        const { count } = incrementDurableRateLimit(sql, key, windowSeconds);
         res.setHeader("X-RateLimit-Limit", max);
         res.setHeader("X-RateLimit-Remaining", Math.max(0, max - count));
 
         if (count > max) {
-          logger.warn(`Rate limit exceeded for ${key}: ${count}/${max}`);
+          logger.warn(`DO rate limit exceeded for ${key}: ${count}/${max}`);
           return res.status(429).json({
             success: false,
             message,
           });
         }
-
         return next();
       }
 
-      // Fallback: In-memory store
+      // Node/test in-memory fallback
       const now = Date.now();
       if (memoryFallbackStore.size > 250) {
         sweepExpiredMemoryKeys(now);
@@ -91,12 +103,19 @@ export const createRedisRateLimiter = ({
           count: 1,
           resetTime: now + windowSeconds * 1000,
         });
+        res.setHeader("X-RateLimit-Limit", max);
+        res.setHeader("X-RateLimit-Remaining", Math.max(0, max - 1));
         return next();
       }
 
       existing.count += 1;
+      res.setHeader("X-RateLimit-Limit", max);
+      res.setHeader("X-RateLimit-Remaining", Math.max(0, max - existing.count));
+
       if (existing.count > max) {
-        logger.warn(`Rate limit (memory fallback) exceeded for ${key}: ${existing.count}/${max}`);
+        logger.warn(
+          `Rate limit (memory fallback) exceeded for ${key}: ${existing.count}/${max}`
+        );
         return res.status(429).json({
           success: false,
           message,
@@ -114,8 +133,8 @@ export const createRedisRateLimiter = ({
 // Pre-configured rate limiters for customer abuse-prone endpoints:
 export const otpSendLimiter = createRedisRateLimiter({
   prefix: "rl:otp:send",
-  windowSeconds: 10 * 60, // 10 minutes
-  max: 5, // 5 requests per 10 mins
+  windowSeconds: 10 * 60,
+  max: 5,
   message: "Too many OTP requests. Please wait a few minutes before trying again.",
   keyGenerator: (req) => {
     const email = (req.body?.email || "").toLowerCase().trim();
@@ -126,8 +145,8 @@ export const otpSendLimiter = createRedisRateLimiter({
 
 export const authLoginLimiter = createRedisRateLimiter({
   prefix: "rl:auth:login",
-  windowSeconds: 10 * 60, // 10 minutes
-  max: 10, // 10 requests per 10 mins
+  windowSeconds: 10 * 60,
+  max: 10,
   message: "Too many login attempts. Please try again after 10 minutes.",
   keyGenerator: (req) => {
     const email = (req.body?.email || "").toLowerCase().trim();
@@ -138,8 +157,8 @@ export const authLoginLimiter = createRedisRateLimiter({
 
 export const paymentLimiter = createRedisRateLimiter({
   prefix: "rl:payment",
-  windowSeconds: 60, // 1 minute
-  max: 20, // 20 requests per minute
+  windowSeconds: 60,
+  max: 20,
   message: "Payment request limit reached. Please wait a moment before trying again.",
   keyGenerator: (req) => req.user?._id?.toString() || resolveClientIp(req),
 });

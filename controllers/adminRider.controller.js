@@ -6,7 +6,13 @@ import RiderOrderTask from "../models/RiderOrderTask.js";
 import RiderPaymentCollection from "../models/RiderPaymentCollection.js";
 import RiderActivityLog from "../models/RiderActivityLog.js";
 import Order from "../models/order.model.js";
-import { delCache, delCachePattern } from "../utils/cache.js";
+import {
+  delCache,
+  delCachePattern,
+  invalidatePublicCache,
+  getCacheStats,
+} from "../utils/cache.js";
+import { getQueuesStatus } from "../queues/queueManager.js";
 import { resolveCanonicalSlot, toISTDateString } from "../utils/slotConfig.js";
 import {
   generateOpaqueToken,
@@ -1813,5 +1819,41 @@ export async function deleteOrderGarmentPhotoByAdmin(req, res) {
     });
   } catch (err) {
     return handleControllerError(res, err, "Failed to remove inspection photo.");
+  }
+}
+
+/**
+ * POST /api/admin/cache/invalidate
+ */
+export async function invalidateCacheByAdmin(req, res) {
+  try {
+    const scope = req.body?.scope || req.query?.scope || "all";
+    const key = req.body?.key || req.query?.key || null;
+    const pattern = req.body?.pattern || req.query?.pattern || null;
+
+    const result = await invalidatePublicCache({ scope, key, pattern });
+    return res.status(200).json({
+      success: true,
+      message: "Cache invalidation completed.",
+      ...result,
+      stats: getCacheStats(),
+    });
+  } catch (err) {
+    return handleControllerError(res, err, "Failed to invalidate cache.");
+  }
+}
+
+/**
+ * GET /api/admin/cache/stats
+ */
+export async function getCacheMetricsByAdmin(req, res) {
+  try {
+    return res.status(200).json({
+      success: true,
+      cache: getCacheStats(),
+      queues: getQueuesStatus(),
+    });
+  } catch (err) {
+    return handleControllerError(res, err, "Failed to read cache/queue metrics.");
   }
 }

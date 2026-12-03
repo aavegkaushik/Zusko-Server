@@ -9,7 +9,13 @@ import { checkEligibility } from "./coupon.controller.js";
 import Address from "../models/Address.js";
 import { calculateDelivery } from "../services/deliveryService.js";
 import { getCache, setCache, delCache, delCachePattern } from "../utils/cache.js";
-import { emailQueue, notificationQueue, dispatchJob } from "../queues/queueManager.js";
+import {
+  emailQueue,
+  notificationQueue,
+  orderEventsQueue,
+  dispatchJob,
+  sanitizeOrderForQueue,
+} from "../queues/queueManager.js";
 import Pricing from "../models/Pricing.js";
 import Promotion from "../models/Promotion.js";
 import {
@@ -182,6 +188,7 @@ const formatPartnerAssignment = (assignment, legacyAgent = null) => {
 // =========================================================
 export const getActiveOrders = async (req, res) => {
   try {
+    const limit = Math.min(Math.max(parseInt(req.query?.limit, 10) || 50, 1), 100);
     const orders = await Order.find({
       ...getUserOrderCriteria(req.user),
       status: {
@@ -191,6 +198,7 @@ export const getActiveOrders = async (req, res) => {
       .populate("pickupPartner.partnerId", "fullName avatar mobileNumber")
       .populate("deliveryPartner.partnerId", "fullName avatar mobileNumber")
       .sort({ createdAt: -1 })
+      .limit(limit)
       .lean();
 
     const sanitizedOrders = orders.map((order) => ({
@@ -218,6 +226,10 @@ export const getActiveOrders = async (req, res) => {
 // =========================================================
 export const getOrderHistory = async (req, res) => {
   try {
+    const page = Math.max(parseInt(req.query?.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query?.limit, 10) || 100, 1), 100);
+    const skip = (page - 1) * limit;
+
     const orders = await Order.find({
       ...getUserOrderCriteria(req.user),
       status: {
@@ -227,6 +239,8 @@ export const getOrderHistory = async (req, res) => {
       .populate("pickupPartner.partnerId", "fullName avatar mobileNumber")
       .populate("deliveryPartner.partnerId", "fullName avatar mobileNumber")
       .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
       .lean();
 
     const sanitizedOrders = orders.map((order) => ({
@@ -347,7 +361,7 @@ export const getOrderTracking = async (req, res) => {
 };
 
 
-// Helper to dispatch cancellation email to user via BullMQ queue (with background fallback)
+// Helper to dispatch cancellation email to user via Cloudflare Queue (with background fallback)
 export const dispatchCancellationEmail = async (order, reason = "") => {
   if (!order || !order.customerEmail) {
     logger.warn("Cannot dispatch cancellation email: missing customerEmail", {
@@ -356,13 +370,13 @@ export const dispatchCancellationEmail = async (order, reason = "") => {
     return;
   }
 
-  const orderData = order.toObject ? order.toObject() : order;
+  const orderData = sanitizeOrderForQueue(order);
   const subject = `Important: Your Zusko Order #${orderData.orderId || orderData._id} Has Been Cancelled`;
 
   dispatchJob(
     emailQueue,
     "send-order-cancelled-email",
-    { order: orderData, reason },
+    { order: orderData, orderMongoId: orderData._id, reason },
     async (data) => {
       try {
         await sendEmail({
@@ -376,7 +390,7 @@ export const dispatchCancellationEmail = async (order, reason = "") => {
         logger.error(`Order cancellation email fallback failed: ${emailErr.message}`);
       }
     },
-    { jobId: `cancel-email-${orderData.orderId || orderData._id}-${Date.now()}` }
+    { jobId: `cancel-email-${orderData.orderId || orderData._id}` }
   ).catch((err) => logger.error(`Error dispatching cancellation email job: ${err.message}`));
 };
 
@@ -1590,22 +1604,37 @@ export const createOrder = async (req, res) => {
     }
 
     // =======================================================
-    // ASYNC TELEGRAM ALERT & EMAIL VIA BULLMQ QUEUES
+    // ASYNC TELEGRAM ALERT, EMAIL & ORDER EVENTS VIA CLOUDFLARE QUEUES
     // =======================================================
-    const orderData = order.toObject ? order.toObject() : order;
+    const orderData = sanitizeOrderForQueue(order);
 
     // Invalidate available coupons cache for customer
     await delCachePattern(`coupons:available:${userId}:*`);
+
+    // Dispatch lightweight order-created domain event
+    dispatchJob(
+      orderEventsQueue,
+      "order-created-postprocess",
+      {
+        orderId: orderData.orderId,
+        orderMongoId: orderData._id,
+        userId: String(userId),
+        total: orderData.total,
+        paymentMethod: orderData.payment?.method,
+      },
+      null,
+      { jobId: `order-created-${orderData.orderId || orderData._id}` }
+    ).catch((err) => console.error("Error dispatching order-created event:", err.message));
 
     const isConfirmedOrder =
       order.payment?.method === "COD" || order.payment?.status === "paid";
 
     if (isConfirmedOrder) {
-      // Dispatch Telegram Alert via BullMQ queue (fallback to background task if Redis offline)
+      // Dispatch Telegram Alert via Cloudflare Queue
       dispatchJob(
         notificationQueue,
         "send-telegram-order-alert",
-        { order: orderData },
+        { order: orderData, orderMongoId: orderData._id },
         async (data) => {
           try {
             await sendTelegramAlert(data.order);
@@ -1616,12 +1645,12 @@ export const createOrder = async (req, res) => {
         { jobId: `tg-${orderData.orderId || order._id}` }
       ).catch((err) => console.error("Error dispatching telegram job:", err.message));
 
-      // Dispatch Confirmation Email via BullMQ queue (fallback to background task if Redis offline)
+      // Dispatch Confirmation Email via Cloudflare Queue
       if (order.customerEmail) {
         dispatchJob(
           emailQueue,
           "send-order-placed-email",
-          { order: orderData },
+          { order: orderData, orderMongoId: orderData._id },
           async (data) => {
             try {
               await sendEmail({

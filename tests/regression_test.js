@@ -2,7 +2,6 @@ import dotenv from "dotenv";
 dotenv.config();
 
 import connectDB from "../config/db.js";
-import redisClient, { isRedisReady } from "../config/redis.js";
 import { getCache, setCache, delCache } from "../utils/cache.js";
 import { emailQueue, notificationQueue, dispatchJob } from "../queues/queueManager.js";
 import Pricing from "../models/Pricing.js";
@@ -33,24 +32,19 @@ async function runTests() {
     const conn = await connectDB();
     assert(conn && conn.readyState === 1, "MongoDB connected with connection pool");
 
-    // 2. Redis & Cache Utilities
-    console.log("\n--- 2. Redis & Cache Fallback ---");
+    // 2. Cloudflare-Native L1 Cache Utilities
+    console.log("\n--- 2. Cache Layer (Set/Get/Delete) ---");
     const testKey = "test:customer:key";
     const testVal = { hello: "zusko", timestamp: Date.now() };
     await setCache(testKey, testVal, 10);
     const retrieved = await getCache(testKey);
-    if (isRedisReady()) {
-      assert(retrieved && retrieved.hello === "zusko", "Redis cache set and get works");
-      await delCache(testKey);
-      const afterDel = await getCache(testKey);
-      assert(afterDel === null, "Redis cache deletion works");
-    } else {
-      console.log("[INFO] Redis server is not currently running locally on 6379; validating graceful fallback.");
-      assert(retrieved === null, "Graceful fallback: returns null on Redis unavailable without crashing");
-    }
+    assert(retrieved && retrieved.hello === "zusko", "Cache set and get works cleanly");
+    await delCache(testKey);
+    const afterDel = await getCache(testKey);
+    assert(afterDel === null, "Cache deletion works cleanly");
 
-    // 3. Queue Dispatch & Graceful Fallback
-    console.log("\n--- 3. BullMQ Queue Dispatch & Graceful Fallback ---");
+    // 3. Queue Dispatch & Async Execution
+    console.log("\n--- 3. Queue Dispatch & Fallback Execution ---");
     let fallbackExecuted = false;
     const dispatchResult = await dispatchJob(
       notificationQueue,
@@ -62,7 +56,7 @@ async function runTests() {
     );
     assert(
       dispatchResult.success === true,
-      `Job dispatched cleanly (via queue or fallback: ${dispatchResult.fallback ? "fallback" : "queued"})`
+      `Job dispatched cleanly (provider: ${dispatchResult.provider || "ok"})`
     );
 
     // 4. Delivery Service & Geocoding Caching

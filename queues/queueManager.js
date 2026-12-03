@@ -1,120 +1,185 @@
-import { Queue } from "bullmq";
-import redisClient, { isRedisReady } from "../config/redis.js";
 import logger from "../utils/logger.js";
-import dotenv from "dotenv";
-import { isCloudflareWorker, scheduleBackgroundTask } from "../utils/runtime.js";
+import { getWorkerEnv, isCloudflareWorker, scheduleBackgroundTask } from "../utils/runtime.js";
+import { executeQueueJob, getQueueConsumerStats } from "../services/queueHandlers.js";
 
-if (!isCloudflareWorker()) {
-  dotenv.config();
+export const emailQueue = {
+  name: "zusko-email-queue",
+  bindingKey: "EMAIL_QUEUE",
+};
+
+export const notificationQueue = {
+  name: "zusko-notification-queue",
+  bindingKey: "NOTIFICATION_QUEUE",
+};
+
+export const orderEventsQueue = {
+  name: "zusko-order-events-queue",
+  bindingKey: "ORDER_EVENTS_QUEUE",
+};
+
+// Backward-compatible alias for legacy imports
+export const invoiceQueue = orderEventsQueue;
+
+const producerMetrics = {
+  enqueued: 0,
+  fallbackExecuted: 0,
+  errors: 0,
+};
+
+/**
+ * Strips heavy Mongoose document metadata and sensitive fields before enqueueing
+ * compact payloads onto Cloudflare Queues.
+ */
+export function sanitizeOrderForQueue(order) {
+  if (!order || typeof order !== "object") return order;
+  const src = typeof order.toObject === "function" ? order.toObject() : order;
+
+  return {
+    _id: src._id ? String(src._id) : undefined,
+    orderId: src.orderId || undefined,
+    customerId: src.customerId ? String(src.customerId) : undefined,
+    customerName: src.customerName || "",
+    customerEmail: src.customerEmail || "",
+    customerPhone: src.customerPhone || "",
+    pickupContact: src.pickupContact
+      ? {
+          name: src.pickupContact.name || "",
+          phone: src.pickupContact.phone || "",
+        }
+      : undefined,
+    items: Array.isArray(src.items)
+      ? src.items.slice(0, 50).map((it) => ({
+          name: it.name || "",
+          service: it.service || "",
+          qty: Number(it.qty || 1),
+          price: Number(it.price || 0),
+        }))
+      : [],
+    address: src.address
+      ? {
+          fullAddress: src.address.fullAddress || "",
+          city: src.address.city || "",
+          pincode: src.address.pincode || "",
+        }
+      : undefined,
+    pickup: src.pickup
+      ? {
+          date: src.pickup.date || null,
+          time: src.pickup.time || "",
+        }
+      : undefined,
+    customSlotFee: Number(src.customSlotFee || 0),
+    total: Number(src.total || 0),
+    status: src.status || "pending",
+    payment: src.payment
+      ? {
+          method: src.payment.method || "",
+          amount: Number(src.payment.amount || 0),
+          status: src.payment.status || "",
+        }
+      : undefined,
+  };
 }
 
-const REDIS_URL = process.env.REDIS_URL || "redis://127.0.0.1:6379";
-const SHOULD_INIT_QUEUES =
-  !isCloudflareWorker() &&
-  process.env.REDIS_ENABLED !== "false" &&
-  process.env.NODE_ENV !== "test";
-
-// Default job options
-const DEFAULT_JOB_OPTIONS = {
-  attempts: 3,
-  backoff: {
-    type: "exponential",
-    delay: 2000,
-  },
-  removeOnComplete: {
-    count: 100, // Keep last 100 completed jobs
-  },
-  removeOnFail: {
-    count: 500, // Keep last 500 failed jobs for debugging
-  },
-};
-
-// Queue connection configuration for BullMQ with gentle retry
-export const queueConnectionOptions = {
-  url: REDIS_URL,
-  maxRetriesPerRequest: null,
-  retryStrategy(times) {
-    return Math.min(Math.max(times * 1000, 3000), 20000);
-  },
-};
-
-let emailQueue = null;
-let notificationQueue = null;
-let invoiceQueue = null;
-let hasLoggedQueueWarning = false;
-
-const attachQueueErrorHandler = (queue, queueName) => {
-  queue.on("error", (err) => {
-    if (err.code === "ECONNREFUSED" || err.message?.includes("ECONNREFUSED")) {
-      if (!hasLoggedQueueWarning) {
-        logger.warn(
-          "Redis unavailable for background queues. Fallback handlers active for email and notification delivery."
-        );
-        hasLoggedQueueWarning = true;
-      }
-      return;
-    }
-    logger.warn(`${queueName} error: ${err.message}`);
-  });
-};
-
-if (!SHOULD_INIT_QUEUES) {
-  logger.info("BullMQ queues skipped in serverless/no-Redis mode; using async fallback handlers.");
-} else {
-  try {
-    emailQueue = new Queue("zusko-user-email", {
-      connection: queueConnectionOptions,
-      defaultJobOptions: DEFAULT_JOB_OPTIONS,
-    });
-
-    notificationQueue = new Queue("zusko-user-notification", {
-      connection: queueConnectionOptions,
-      defaultJobOptions: DEFAULT_JOB_OPTIONS,
-    });
-
-    invoiceQueue = new Queue("zusko-user-invoice", {
-      connection: queueConnectionOptions,
-      defaultJobOptions: DEFAULT_JOB_OPTIONS,
-    });
-
-    attachQueueErrorHandler(emailQueue, "EmailQueue");
-    attachQueueErrorHandler(notificationQueue, "NotificationQueue");
-    attachQueueErrorHandler(invoiceQueue, "InvoiceQueue");
-  } catch (err) {
-    logger.error(`Error initializing queues: ${err.message}`);
+export function sanitizeQueuePayload(data = {}) {
+  if (!data || typeof data !== "object") return data;
+  const cleaned = { ...data };
+  if (cleaned.order) {
+    cleaned.order = sanitizeOrderForQueue(cleaned.order);
   }
+  return cleaned;
 }
 
 /**
- * Safely add a job to a queue. If Redis or BullMQ is unavailable, execute fallback asynchronously or log.
+ * Dispatch a job onto a Cloudflare Queue producer binding.
+ * Falls back cleanly to background execution inside non-Worker / unit test environments.
  */
-export const dispatchJob = async (queue, jobName, data, fallbackFn = null, jobOptions = {}) => {
-  if (queue && isRedisReady()) {
+export const dispatchJob = async (
+  queue,
+  jobName,
+  data = {},
+  fallbackFn = null,
+  jobOptions = {}
+) => {
+  const sanitizedData = sanitizeQueuePayload(data);
+  const jobId =
+    jobOptions.jobId ||
+    `${jobName}-${sanitizedData?.order?.orderId || sanitizedData?.orderId || Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
+  const workerEnv = getWorkerEnv();
+  const binding = queue?.bindingKey ? workerEnv?.[queue.bindingKey] : null;
+
+  if (binding && typeof binding.send === "function") {
     try {
-      const job = await queue.add(jobName, data, jobOptions);
-      logger.info(`Queue added: [${queue.name}] job: ${jobName} (id: ${job.id})`);
-      return { success: true, jobId: job.id };
+      const sendOptions = {};
+      if (jobOptions.delaySeconds && Number(jobOptions.delaySeconds) > 0) {
+        sendOptions.delaySeconds = Math.min(Number(jobOptions.delaySeconds), 43200);
+      }
+
+      const envelope = {
+        jobName,
+        jobId,
+        data: sanitizedData,
+        enqueuedAt: Date.now(),
+      };
+
+      await binding.send(envelope, sendOptions);
+      producerMetrics.enqueued += 1;
+      logger.info(`Cloudflare Queue enqueued [${queue.name}] job: ${jobName} (id: ${jobId})`);
+      return {
+        success: true,
+        provider: "cloudflare-queues",
+        queue: queue.name,
+        jobId,
+      };
     } catch (err) {
-      logger.warn(`Failed to dispatch job [${jobName}] to queue: ${err.message}. Triggering fallback.`);
+      producerMetrics.errors += 1;
+      logger.warn(
+        `Failed to publish job [${jobName}] to Cloudflare Queue [${queue?.name}]: ${err.message}. Falling back.`
+      );
     }
   }
 
-  // Graceful fallback: run directly in background if fallback provided
-  if (typeof fallbackFn === "function") {
-    try {
-      scheduleBackgroundTask(
-        Promise.resolve(fallbackFn(data)).catch((fallbackErr) => {
+  // Non-Worker / unit-test / local-fallback path
+  const runner =
+    typeof fallbackFn === "function"
+      ? () => fallbackFn(sanitizedData)
+      : () => executeQueueJob(queue?.name || "local", { jobName, jobId, data: sanitizedData });
+
+  try {
+    producerMetrics.fallbackExecuted += 1;
+    scheduleBackgroundTask(
+      Promise.resolve()
+        .then(runner)
+        .catch((fallbackErr) => {
           logger.error(`Fallback execution failed for [${jobName}]: ${fallbackErr.message}`);
         })
-      );
-      return { success: true, fallback: true };
-    } catch (fallbackErr) {
-      logger.error(`Fallback synchronous error for [${jobName}]: ${fallbackErr.message}`);
-      return { success: false, error: fallbackErr.message };
-    }
+    );
+    return {
+      success: true,
+      fallback: true,
+      provider: isCloudflareWorker() ? "worker-waituntil-fallback" : "node-async-fallback",
+      jobId,
+    };
+  } catch (err) {
+    producerMetrics.errors += 1;
+    logger.error(`Queue dispatch fallback error for [${jobName}]: ${err.message}`);
+    return { success: false, error: err.message };
   }
-
-  return { success: false, queued: false };
 };
 
-export { emailQueue, notificationQueue, invoiceQueue };
+export const getQueuesStatus = () => {
+  const workerEnv = getWorkerEnv();
+  return {
+    provider: isCloudflareWorker() ? "cloudflare-queues" : "async-fallback",
+    bindings: {
+      email: Boolean(workerEnv?.EMAIL_QUEUE),
+      notification: Boolean(workerEnv?.NOTIFICATION_QUEUE),
+      orderEvents: Boolean(workerEnv?.ORDER_EVENTS_QUEUE),
+    },
+    producer: { ...producerMetrics },
+    consumer: getQueueConsumerStats(),
+  };
+};

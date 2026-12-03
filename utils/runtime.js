@@ -1,6 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-const waitUntilStorage = new AsyncLocalStorage();
+const runtimeStorage = new AsyncLocalStorage();
+
+let activeWorkerRuntime = {
+  waitUntil: null,
+  env: null,
+  sql: null,
+  wsBroadcaster: null,
+  wsStatsGetter: null,
+};
 
 export function markCloudflareWorkerRuntime() {
   globalThis.__CLOUDFLARE_WORKER__ = true;
@@ -22,7 +30,7 @@ export function isCloudflareWorker() {
 
 /**
  * Mirrors Cloudflare Worker `env` string vars/secrets onto `process.env`
- * without altering already-set non-empty values unless overwritten explicitly.
+ * without altering runtime bindings.
  */
 export function syncProcessEnvFromWorkerEnv(workerEnv) {
   if (!workerEnv || typeof workerEnv !== "object") return;
@@ -36,11 +44,66 @@ export function syncProcessEnvFromWorkerEnv(workerEnv) {
   }
 }
 
-export function runWithWorkerContext(waitUntilFn, fn) {
-  if (typeof waitUntilFn !== "function") {
+export function setWorkerRuntimeState(partialState = {}) {
+  if (!partialState || typeof partialState !== "object") return;
+  activeWorkerRuntime = {
+    ...activeWorkerRuntime,
+    ...Object.fromEntries(
+      Object.entries(partialState).filter(([, val]) => val !== undefined)
+    ),
+  };
+}
+
+export function runWithWorkerContext(contextOrWaitUntil, fn) {
+  const ctxObj =
+    typeof contextOrWaitUntil === "function"
+      ? { waitUntil: contextOrWaitUntil }
+      : contextOrWaitUntil && typeof contextOrWaitUntil === "object"
+        ? contextOrWaitUntil
+        : null;
+
+  if (!ctxObj) {
     return fn();
   }
-  return waitUntilStorage.run(waitUntilFn, fn);
+
+  setWorkerRuntimeState(ctxObj);
+  return runtimeStorage.run(ctxObj, fn);
+}
+
+export function getWorkerContext() {
+  const scoped = runtimeStorage.getStore();
+  if (!scoped) return activeWorkerRuntime;
+  return {
+    waitUntil: scoped.waitUntil || activeWorkerRuntime.waitUntil,
+    env: scoped.env || activeWorkerRuntime.env,
+    sql: scoped.sql || activeWorkerRuntime.sql,
+    wsBroadcaster: scoped.wsBroadcaster || activeWorkerRuntime.wsBroadcaster,
+    wsStatsGetter: scoped.wsStatsGetter || activeWorkerRuntime.wsStatsGetter,
+  };
+}
+
+export function getWorkerEnv() {
+  return getWorkerContext()?.env || null;
+}
+
+export function getDOSql() {
+  return getWorkerContext()?.sql || null;
+}
+
+export function getWsBroadcaster() {
+  return getWorkerContext()?.wsBroadcaster || null;
+}
+
+export function getWsStats() {
+  const getter = getWorkerContext()?.wsStatsGetter;
+  if (typeof getter === "function") {
+    try {
+      return getter();
+    } catch {
+      return { activeWebSockets: 0, connectedRiders: 0 };
+    }
+  }
+  return null;
 }
 
 /**
@@ -50,7 +113,7 @@ export function scheduleBackgroundTask(promiseOrFn) {
   const promise = Promise.resolve().then(() =>
     typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn
   );
-  const waitUntil = waitUntilStorage.getStore();
+  const waitUntil = getWorkerContext()?.waitUntil;
   if (typeof waitUntil === "function") {
     waitUntil(promise);
   }

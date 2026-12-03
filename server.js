@@ -9,7 +9,8 @@ import cookieParser from "cookie-parser";
 import mongoose from "mongoose";
 
 import connectDB, { isDBConnected } from "./config/db.js";
-import { isRedisReady, getRedisClient } from "./config/redis.js";
+import { getCacheStats } from "./utils/cache.js";
+import { getQueuesStatus } from "./queues/queueManager.js";
 import logger from "./utils/logger.js";
 import {
   initRiderSocket,
@@ -130,7 +131,8 @@ const healthHandler = async (req, res) => {
   }
 
   const dbStatus = isDBConnected() ? "connected" : "disconnected";
-  const redisStatus = isRedisReady() ? "connected" : "disconnected";
+  const cacheStats = getCacheStats();
+  const queueStats = getQueuesStatus();
   const mem =
     typeof process.memoryUsage === "function"
       ? process.memoryUsage()
@@ -151,7 +153,8 @@ const healthHandler = async (req, res) => {
     },
     services: {
       database: dbStatus,
-      redis: redisStatus,
+      cache: cacheStats,
+      queues: queueStats,
       socketIo: getRiderIOStatus(),
     },
   });
@@ -256,12 +259,6 @@ const gracefulShutdown = async (signal) => {
     if (mongoose.connection.readyState === 1) {
       await mongoose.connection.close(false);
       logger.info("MongoDB connection closed cleanly.");
-    }
-
-    const redis = getRedisClient();
-    if (redis && redis.status === "ready") {
-      await redis.quit();
-      logger.info("Redis client disconnected cleanly.");
     }
 
     logger.info("Graceful shutdown completed successfully.");

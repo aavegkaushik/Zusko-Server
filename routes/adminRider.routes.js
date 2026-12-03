@@ -30,6 +30,8 @@ import {
   getOrderPickupInspectionByAdmin,
   approvePickupInspectionExceptionByAdmin,
   deleteOrderGarmentPhotoByAdmin,
+  invalidateCacheByAdmin,
+  getCacheMetricsByAdmin,
 } from "../controllers/adminRider.controller.js";
 
 const router = express.Router();
@@ -83,5 +85,9 @@ router.get("/rider-tasks", listRiderTasksByAdmin);
 router.get("/rider-collections", listRiderCollectionsByAdmin);
 router.post("/rider-collections/:collectionId/reconcile", reconcileCashCollectionByAdmin);
 router.get("/rider-analytics", getRiderAnalyticsByAdmin);
+
+// Cloudflare KV Cache & Queue Observability / Invalidation
+router.post("/cache/invalidate", invalidateCacheByAdmin);
+router.get("/cache/stats", getCacheMetricsByAdmin);
 
 export default router;

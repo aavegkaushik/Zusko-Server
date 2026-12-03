@@ -1,7 +1,14 @@
+import mongoose from "mongoose";
 import Coupon from "../models/coupon.model.js";
 import CouponUsage from "../models/couponUsage.model.js";
 import Order from "../models/order.model.js";
-import { getCache, setCache, delCachePattern } from "../utils/cache.js";
+import {
+  getCache,
+  setCache,
+  delCachePattern,
+  getOrSetPublicCache,
+  bumpCacheVersion,
+} from "../utils/cache.js";
 
 // ============================================================
 // CONSTANTS
@@ -49,42 +56,44 @@ const normalizeArray = (value) => {
 };
 
 const getOrderStats = async (userId) => {
-  const orders = await Order.find({
-    customerId: userId,
-    status: { $ne: "cancelled" },
-  })
-    .select("total createdAt status")
-    .lean();
+  if (!userId) {
+    return { orderCount: 0, lifetimeSpend: 0, lastOrder: null };
+  }
 
-  const orderCount = orders.length;
+  const normalizedCustomerId = mongoose.Types.ObjectId.isValid(userId)
+    ? new mongoose.Types.ObjectId(userId)
+    : userId;
 
-  const lifetimeSpend = orders.reduce(
-    (sum, order) =>
-      sum + toNumber(order.total, 0),
-    0
-  );
-
-  const lastOrder = orders.reduce(
-    (latest, order) => {
-      if (!order.createdAt) return latest;
-
-      if (
-        !latest ||
-        new Date(order.createdAt) >
-          new Date(latest)
-      ) {
-        return order.createdAt;
-      }
-
-      return latest;
+  const [agg] = await Order.aggregate([
+    {
+      $match: {
+        customerId: normalizedCustomerId,
+        status: { $ne: "cancelled" },
+      },
     },
-    null
-  );
+    { $sort: { createdAt: -1 } },
+    {
+      $group: {
+        _id: null,
+        orderCount: { $sum: 1 },
+        lifetimeSpend: { $sum: { $ifNull: ["$total", 0] } },
+        lastOrder: { $first: "$createdAt" },
+      },
+    },
+  ]);
+
+  if (!agg) {
+    return {
+      orderCount: 0,
+      lifetimeSpend: 0,
+      lastOrder: null,
+    };
+  }
 
   return {
-    orderCount,
-    lifetimeSpend,
-    lastOrder,
+    orderCount: Number(agg.orderCount || 0),
+    lifetimeSpend: toNumber(agg.lifetimeSpend, 0),
+    lastOrder: agg.lastOrder || null,
   };
 };
 
@@ -940,13 +949,21 @@ export const getAvailableCoupons =
         });
       }
 
-      const coupons =
-        await Coupon.find({
-          isActive: true,
-        }).sort({
-          autoApply: -1,
-          createdAt: -1,
-        }).lean();
+      const { value: coupons } = await getOrSetPublicCache({
+        scope: "coupons",
+        baseKey: "coupons:public:active",
+        ttlSeconds: 180,
+        bypass: req.query?.fresh === "true" || req.query?.nocache === "true",
+        fetcher: () =>
+          Coupon.find({
+            isActive: true,
+          })
+            .sort({
+              autoApply: -1,
+              createdAt: -1,
+            })
+            .lean(),
+      });
 
       const preloadedStats = user?._id ? await getOrderStats(user._id) : null;
       const result = [];
@@ -1365,6 +1382,8 @@ export const createCoupon =
             ),
         });
 
+      await bumpCacheVersion("coupons");
+
       return res.status(201).json({
         success: true,
         message:
@@ -1733,6 +1752,7 @@ export const updateCoupon =
       }
 
       await coupon.save();
+      await bumpCacheVersion("coupons");
 
       return res.json({
         success: true,
@@ -1778,6 +1798,7 @@ export const toggleCoupon =
         !coupon.isActive;
 
       await coupon.save();
+      await bumpCacheVersion("coupons");
 
       return res.json({
         success: true,
@@ -1823,6 +1844,7 @@ export const deleteCoupon =
       await Coupon.deleteOne({
         _id: coupon._id,
       });
+      await bumpCacheVersion("coupons");
 
       return res.json({
         success: true,

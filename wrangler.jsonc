@@ -36,5 +36,53 @@
         "ZuskoBackendDO"
       ]
     }
-  ]
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "ZUSKO_CACHE",
+      "id": "271a4e38fdbd4aac8019de0c685bab77"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "EMAIL_QUEUE",
+        "queue": "zusko-email-queue"
+      },
+      {
+        "binding": "NOTIFICATION_QUEUE",
+        "queue": "zusko-notification-queue"
+      },
+      {
+        "binding": "ORDER_EVENTS_QUEUE",
+        "queue": "zusko-order-events-queue"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "zusko-email-queue",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "retry_delay": 30,
+        "dead_letter_queue": "zusko-dlq"
+      },
+      {
+        "queue": "zusko-notification-queue",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "retry_delay": 30,
+        "dead_letter_queue": "zusko-dlq"
+      },
+      {
+        "queue": "zusko-order-events-queue",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "retry_delay": 30,
+        "dead_letter_queue": "zusko-dlq"
+      }
+    ]
+  }
 }

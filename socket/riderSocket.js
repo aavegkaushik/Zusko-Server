@@ -8,6 +8,7 @@ import Vendor from "../models/Vendor.js";
 import User from "../models/user.model.js";
 import logger from "../utils/logger.js";
 import { getRiderJwtSecret } from "../middleware/riderAuth.middleware.js";
+import { getWsBroadcaster, getWsStats, isCloudflareWorker } from "../utils/runtime.js";
 
 let ioInstance = null;
 const connectedRiderSockets = new Map(); // riderObjectId -> Set<socketId>
@@ -61,7 +62,7 @@ function extractHandshakeToken(socket) {
   return "";
 }
 
-async function authenticateSocketPrincipal(token) {
+export async function authenticateSocketPrincipal(token) {
   if (!token) {
     throw new Error("AUTH_REQUIRED: Missing Socket.IO authentication token.");
   }
@@ -173,7 +174,7 @@ async function authenticateSocketPrincipal(token) {
   throw new Error("AUTH_FORBIDDEN: Admin authorization required.");
 }
 
-async function resolveTaskForSocketJoin(taskIdentifier) {
+export async function resolveTaskForSocketJoin(taskIdentifier) {
   if (!taskIdentifier) return null;
   const raw = String(taskIdentifier).trim();
   if (mongoose.isValidObjectId(raw)) {
@@ -355,8 +356,18 @@ export function getRiderIO() {
 }
 
 export function getRiderIOStatus() {
+  if (isCloudflareWorker()) {
+    const wsStats = getWsStats();
+    return {
+      initialized: true,
+      transport: "do-hibernated-websocket",
+      connectedRiders: wsStats?.connectedRiders ?? 0,
+      activeWebSockets: wsStats?.activeWebSockets ?? 0,
+    };
+  }
   return {
     initialized: Boolean(ioInstance),
+    transport: "socket.io",
     connectedRiders: connectedRiderSockets.size,
   };
 }
@@ -371,23 +382,42 @@ export async function closeRiderSocket() {
 }
 
 export function emitRiderEvent(riderObjectId, event, data) {
-  if (!ioInstance || !riderObjectId) return;
-  ioInstance.to(`rider:${String(riderObjectId)}`).emit(event, data);
+  if (!riderObjectId || !event) return;
+  if (ioInstance) {
+    ioInstance.to(`rider:${String(riderObjectId)}`).emit(event, data);
+  }
+  const broadcaster = getWsBroadcaster();
+  if (broadcaster) {
+    broadcaster({ riderObjectId, riderEvent: event, payload: data });
+  }
 }
 
 export function emitAdminEvent(event, data) {
-  if (!ioInstance) return;
-  ioInstance.to("admin:operations").emit(event, data);
-  ioInstance.to("admin_dashboard").emit(event, data);
+  if (!event) return;
+  if (ioInstance) {
+    ioInstance.to("admin:operations").emit(event, data);
+    ioInstance.to("admin_dashboard").emit(event, data);
+  }
+  const broadcaster = getWsBroadcaster();
+  if (broadcaster) {
+    broadcaster({ adminEvent: event, payload: data });
+  }
 }
 
 export function emitTaskEvent(taskObjectId, event, data) {
-  if (!ioInstance || !taskObjectId) return;
-  ioInstance.to(`task:${String(taskObjectId)}`).emit(event, data);
+  if (!taskObjectId || !event) return;
+  if (ioInstance) {
+    ioInstance.to(`task:${String(taskObjectId)}`).emit(event, data);
+  }
+  const broadcaster = getWsBroadcaster();
+  if (broadcaster) {
+    broadcaster({ taskObjectId, taskEvent: event, payload: data });
+  }
 }
 
 /**
  * Unified non-blocking dispatcher for logistics & payment real-time events.
+ * Routes both to Socket.IO (EC2/Node) and Cloudflare DO Hibernatable WebSockets.
  */
 export function emitLogisticsEvent({
   riderObjectId = null,
@@ -397,19 +427,35 @@ export function emitLogisticsEvent({
   taskEvent = null,
   payload = {},
 }) {
-  if (!ioInstance) return;
+  const broadcaster = getWsBroadcaster();
+  if (!ioInstance && !broadcaster) return;
+
   const enriched = {
     ...payload,
     emittedAt: payload.emittedAt || new Date().toISOString(),
   };
 
-  if (riderObjectId && riderEvent) {
-    emitRiderEvent(riderObjectId, riderEvent, enriched);
+  if (ioInstance) {
+    if (riderObjectId && riderEvent) {
+      ioInstance.to(`rider:${String(riderObjectId)}`).emit(riderEvent, enriched);
+    }
+    if (adminEvent) {
+      ioInstance.to("admin:operations").emit(adminEvent, enriched);
+      ioInstance.to("admin_dashboard").emit(adminEvent, enriched);
+    }
+    if (taskObjectId && taskEvent) {
+      ioInstance.to(`task:${String(taskObjectId)}`).emit(taskEvent, enriched);
+    }
   }
-  if (adminEvent) {
-    emitAdminEvent(adminEvent, enriched);
-  }
-  if (taskObjectId && taskEvent) {
-    emitTaskEvent(taskObjectId, taskEvent, enriched);
+
+  if (broadcaster) {
+    broadcaster({
+      riderObjectId,
+      taskObjectId,
+      riderEvent,
+      adminEvent,
+      taskEvent,
+      payload: enriched,
+    });
   }
 }

@@ -6,6 +6,11 @@ import Order from "../models/order.model.js";
 import { delCache, delCachePattern, setCache, getCache } from "../utils/cache.js";
 import { sendTelegramAlert } from "../services/telegramService.js";
 import {
+  notificationQueue,
+  orderEventsQueue,
+  dispatchJob,
+} from "../queues/queueManager.js";
+import {
   verifyRazorpayWebhookSignature,
   reconcileRiderRazorpayWebhook,
 } from "../services/riderPaymentService.js";
@@ -450,15 +455,38 @@ export const handleRazorpayWebhook = async (req, res) => {
           await delCache(`tracking:${order._id}`);
           await delCachePattern(`orders:*`);
 
-          try {
-            await sendTelegramAlert(
-              `⚡ *WEBHOOK: PAYMENT CAPTURED!*\n` +
-              `Order ID: \`${order.orderId}\`\n` +
-              `Customer: *${order.customerName}*\n` +
-              `Total: *₹${order.total}* (PAID ONLINE - Webhook Reconciled)\n` +
-              `Payment ID: \`${paymentId}\``
-            );
-          } catch (e) {}
+          const webhookAlertText =
+            `⚡ *WEBHOOK: PAYMENT CAPTURED!*\n` +
+            `Order ID: \`${order.orderId}\`\n` +
+            `Customer: *${order.customerName}*\n` +
+            `Total: *₹${order.total}* (PAID ONLINE - Webhook Reconciled)\n` +
+            `Payment ID: \`${paymentId}\``;
+
+          dispatchJob(
+            notificationQueue,
+            "send-telegram-text-alert",
+            {
+              message: webhookAlertText,
+              orderId: order.orderId,
+              paymentId,
+            },
+            async (data) => {
+              await sendTelegramAlert(data.message).catch(() => {});
+            },
+            { jobId: `webhook-tg-${order.orderId || order._id}-${paymentId}` }
+          ).catch(() => {});
+
+          dispatchJob(
+            orderEventsQueue,
+            "order-payment-settled",
+            {
+              orderId: order.orderId,
+              orderMongoId: String(order._id),
+              paymentId,
+            },
+            null,
+            { jobId: `webhook-settled-${order.orderId || order._id}-${paymentId}` }
+          ).catch(() => {});
 
           console.log(`Order ${order.orderId} updated to PAID via Webhook.`);
         }
@@ -625,11 +653,12 @@ export const payPendingOrder = async (req, res) => {
 export const getPaymentMethods = async (req, res) => {
   try {
     const user = await User.findById(req.user._id)
-      .select("savedPaymentMethods");
+      .select("savedPaymentMethods")
+      .lean();
 
     res.status(200).json({
       success: true,
-      data: user.savedPaymentMethods || [],
+      data: user?.savedPaymentMethods || [],
     });
 
   } catch (err) {

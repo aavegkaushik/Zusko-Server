@@ -2,6 +2,13 @@ import Job from "../models/Job.model.js";
 import Application from "../models/Application.model.js";
 import { uploadToCloudinary } from "../utils/uploadToCloudinary.js";
 import { sendEmail } from "../utils/sendEmail.js";
+import { generateCareerApplicationEmail } from "../utils/orderEmails.js";
+import { getOrSetPublicCache, bumpCacheVersion } from "../utils/cache.js";
+import { emailQueue, dispatchJob } from "../queues/queueManager.js";
+
+const CAREERS_CACHE_KEY = "careers:jobs:active";
+const CAREERS_CACHE_TTL = 600;
+
 export const applyJob = async (req, res) => {
     try {
         const {
@@ -47,117 +54,34 @@ export const applyJob = async (req, res) => {
             resumePublicId: uploadedResume.public_id,
         });
 
-        // Fetch Job Details
-const job = await Job.findById(jobId);
-const LOGO_URL = "https://www.zusko.in/assets/zusko-CuTZ8EeH.png"
-// Send Confirmation Email
-try {
-  await sendEmail({
-    to: email,
-    from: process.env.CAREERS_MAIL_FROM,
-    subject: `Application Received – ${job?.title || "Zusko Careers"}`,
-    html: `
-<div style="background:#f3f2f1;padding:40px 20px;font-family:'Segoe UI',Arial,sans-serif;">
+        // Fetch Job Details (lean read)
+        const job = await Job.findById(jobId).select("title").lean();
 
-  <table width="600" align="center" style="background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,0.08);">
-
-    <!-- Header -->
-    <tr>
-      <td style="padding:24px 32px;border-bottom:1px solid #e5e5e5;">
-        <img src="${LOGO_URL}" alt="Zusko" style="height:42px;">
-      </td>
-    </tr>
-
-    <!-- Body -->
-    <tr>
-      <td style="padding:40px 32px;">
-
-        <h1 style="margin:0 0 24px;color:#323130;font-size:28px;">
-          Application Received
-        </h1>
-
-        <p style="font-size:16px;color:#323130;">
-          Hi <strong>${fullName}</strong>,
-        </p>
-
-        <p style="font-size:15px;color:#605e5c;line-height:1.7;">
-          Thank you for applying to <strong>Zusko</strong>.
-          We've successfully received your application for the role of
-          <strong>${job?.title}</strong>.
-        </p>
-
-        <table width="100%" style="background:#faf9f8;border:1px solid #edebe9;border-radius:10px;margin:30px 0;">
-          <tr>
-            <td style="padding:24px;">
-
-              <div style="font-size:13px;color:#605e5c;">Position</div>
-
-              <div style="font-size:18px;font-weight:600;color:#323130;margin-top:6px;">
-                ${job?.title}
-              </div>
-
-              <div style="margin-top:20px;font-size:13px;color:#605e5c;">
-                Application Status
-              </div>
-
-              <div style="
-                display:inline-block;
-                background:#fff4ce;
-                color:#8a6d00;
-                padding:8px 16px;
-                border-radius:999px;
-                margin-top:8px;
-                font-weight:600;
-              ">
-                Applied
-              </div>
-
-            </td>
-          </tr>
-        </table>
-
-        <p style="font-size:15px;color:#605e5c;line-height:1.7;">
-          Our recruitment team will carefully review your profile.
-          If shortlisted, we'll contact you regarding the next steps.
-        </p>
-
-      </td>
-    </tr>
-
-    <!-- Footer -->
-    <tr>
-      <td style="background:#faf9f8;padding:24px 32px;border-top:1px solid #edebe9;">
-
-        <p style="margin:0;font-weight:600;color:#323130;">
-          Team Zusko
-        </p>
-
-        <p style="margin:10px 0;color:#605e5c;font-size:13px;">
-          Building the future of smart laundry experiences.
-        </p>
-
-        <p style="margin:0;color:#8a8886;font-size:12px;">
-          careers@zusko.in • www.zusko.in
-        </p>
-
-        <p style="margin-top:10px;color:#8a8886;font-size:12px;">
-          © ${new Date().getFullYear()} Zusko. All rights reserved.
-          <strong>Note: </strong>This is an automated message. Please do not reply to this email.
-        </p>
-
-      </td>
-    </tr>
-
-  </table>
-
-</div>
-`,
-  });
-
-  console.log(`Confirmation email sent to ${email}`);
-} catch (emailError) {
-  console.error("Confirmation email failed:", emailError);
-}
+        // Dispatch confirmation email asynchronously via Cloudflare Queue
+        dispatchJob(
+          emailQueue,
+          "send-career-application-email",
+          {
+            to: email,
+            fullName,
+            jobTitle: job?.title || "Zusko Careers",
+            applicationId: String(application._id),
+          },
+          async (data) => {
+            await sendEmail({
+              to: data.to,
+              from: process.env.CAREERS_MAIL_FROM || process.env.MAIL_FROM,
+              subject: `Application Received – ${data.jobTitle}`,
+              html: generateCareerApplicationEmail({
+                fullName: data.fullName,
+                jobTitle: data.jobTitle,
+              }),
+            });
+          },
+          { jobId: `career-email-${application._id}` }
+        ).catch((emailErr) =>
+          console.error("Career confirmation queue error:", emailErr.message)
+        );
 
         res.status(201).json({
             success: true,
@@ -177,9 +101,17 @@ try {
 
 export const getJobs = async (req, res) => {
     try {
-        const jobs = await Job.find({
-            isActive: true,
-        }).sort({ createdAt: -1 });
+        const isBypass = req.query?.fresh === "true" || req.query?.nocache === "true";
+        const { value: jobs } = await getOrSetPublicCache({
+          scope: "careers",
+          baseKey: CAREERS_CACHE_KEY,
+          ttlSeconds: CAREERS_CACHE_TTL,
+          bypass: isBypass,
+          fetcher: () =>
+            Job.find({ isActive: true })
+              .sort({ createdAt: -1 })
+              .lean(),
+        });
 
         res.status(200).json({
             success: true,
@@ -198,7 +130,8 @@ export const getApplications = async (req, res) => {
     try {
         const applications = await Application.find()
             .populate("job")
-            .sort({ createdAt: -1 });
+            .sort({ createdAt: -1 })
+            .lean();
 
         res.status(200).json({
             success: true,
@@ -234,6 +167,8 @@ export const createJob = async (req, res) => {
             description,
             requirements,
         });
+
+        await bumpCacheVersion("careers");
 
         res.status(201).json({
             success: true,

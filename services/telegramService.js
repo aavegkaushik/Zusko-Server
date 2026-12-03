@@ -1,13 +1,19 @@
 import axios from "axios";
 import logger from "../utils/logger.js";
 
-export const sendTelegramAlert = async (orderOrMessage) => {
+export const sendTelegramAlert = async (orderOrMessage, options = {}) => {
+  const { throwOnError = false, dryRun = false } = options || {};
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
 
+  if (dryRun) {
+    logger.info("Telegram alert dry-run executed cleanly.");
+    return { delivered: false, dryRun: true };
+  }
+
   if (!botToken || !chatId) {
     logger.warn("Telegram alert skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured");
-    return;
+    return { delivered: false, skipped: true };
   }
 
   let messageText = "";
@@ -72,10 +78,15 @@ ${order.address?.pincode || ""}
       }
     );
     logger.info("Telegram alert sent successfully");
+    return { delivered: true };
   } catch (error) {
     logger.warn("Telegram Alert failed:", {
       message: error.message,
       status: error.response?.status,
     });
+    if (throwOnError) {
+      throw error;
+    }
+    return { delivered: false, error: error.message };
   }
 };
