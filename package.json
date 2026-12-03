@@ -2,13 +2,14 @@
   "name": "server",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "build": "node server.js",
+    "build": "wrangler deploy --dry-run",
+    "cf:validate": "wrangler deploy --dry-run",
     "cf:dev": "wrangler dev",
     "cf:deploy": "wrangler deploy",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node tests/cloudflare_native_test.js",
     "dev": "nodemon server.js"
   },
   "keywords": [],

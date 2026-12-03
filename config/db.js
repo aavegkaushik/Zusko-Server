@@ -1,7 +1,11 @@
 import mongoose from "mongoose";
 import logger from "../utils/logger.js";
 import dotenv from "dotenv";
-import { isCloudflareWorker } from "../utils/runtime.js";
+import {
+  isCloudflareWorker,
+  getNormalizedEnvVar,
+  syncProcessEnvFromWorkerEnv,
+} from "../utils/runtime.js";
 
 if (!isCloudflareWorker()) {
   dotenv.config();
@@ -15,7 +19,39 @@ const parseEnvInt = (val, defaultVal) => {
   return Number.isNaN(parsed) || parsed <= 0 ? defaultVal : parsed;
 };
 
-export const connectDB = async (retries = 5, retryDelayMs = 2000) => {
+async function resolveMongoUri(explicitUri) {
+  if (typeof explicitUri === "string" && explicitUri.trim()) {
+    return explicitUri.trim();
+  }
+
+  const resolved =
+    getNormalizedEnvVar("MONGO_URI") || getNormalizedEnvVar("MONGODB_URI");
+  if (resolved) {
+    return resolved;
+  }
+
+  if (isCloudflareWorker()) {
+    try {
+      const cfWorkers = await import("cloudflare:workers");
+      if (cfWorkers?.env) {
+        syncProcessEnvFromWorkerEnv(cfWorkers.env);
+        const cfUri = cfWorkers.env.MONGO_URI || cfWorkers.env.MONGODB_URI;
+        if (typeof cfUri === "string" && cfUri.trim()) {
+          return cfUri.trim();
+        }
+      }
+    } catch {
+      // Fallback handled below
+    }
+  }
+
+  return "";
+}
+
+export const hasMongoUriConfigured = () =>
+  Boolean(getNormalizedEnvVar("MONGO_URI") || getNormalizedEnvVar("MONGODB_URI"));
+
+export const connectDB = async (retries = 5, retryDelayMs = 2000, explicitUri = null) => {
   if (isConnected && mongoose.connection.readyState === 1) {
     return mongoose.connection;
   }
@@ -25,9 +61,12 @@ export const connectDB = async (retries = 5, retryDelayMs = 2000) => {
   }
 
   const runConnect = async () => {
-    const mongoUri = process.env.MONGO_URI;
+    const mongoUri = await resolveMongoUri(explicitUri);
     if (!mongoUri) {
-      throw new Error("MONGO_URI is not defined in environment variables");
+      const hint = isCloudflareWorker()
+        ? " Configure MONGO_URI as a Cloudflare Worker secret (Dashboard -> Settings -> Variables and Secrets or `npx wrangler secret put MONGO_URI`)."
+        : "";
+      throw new Error(`MONGO_URI is not defined in environment variables.${hint}`);
     }
 
     const inWorker = isCloudflareWorker();

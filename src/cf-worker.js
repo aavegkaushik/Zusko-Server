@@ -1,4 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
+import {
+  markCloudflareWorkerRuntime,
+  syncProcessEnvFromWorkerEnv,
+  setWorkerRuntimeState,
+  runWithWorkerContext,
+} from "../utils/runtime.js";
+
+markCloudflareWorkerRuntime();
 
 const INTERNAL_PORT = 8787;
 
@@ -29,12 +37,20 @@ export class ZuskoBackendDO extends DurableObject {
     super(ctx, env);
     this.ctx = ctx;
     this.env = env;
+    markCloudflareWorkerRuntime();
+    syncProcessEnvFromWorkerEnv(env);
+    this.syncEnv = syncProcessEnvFromWorkerEnv;
+    this.runWithWorkerContext = runWithWorkerContext;
+    this.setRuntimeState = setWorkerRuntimeState;
+    setWorkerRuntimeState({
+      waitUntil: (promise) => ctx.waitUntil(promise),
+      env,
+      sql: ctx.storage.sql,
+    });
+
     this.bootPromise = null;
     this.schemaReady = false;
     this.handleAsNodeRequest = null;
-    this.runWithWorkerContext = null;
-    this.syncEnv = null;
-    this.setRuntimeState = null;
     this.connectDB = null;
     this.isDBConnected = null;
     this.authenticateSocketPrincipal = null;
@@ -162,13 +178,8 @@ export class ZuskoBackendDO extends DurableObject {
 
       this.ensureDOSchema();
 
-      const runtimeMod = await import("../utils/runtime.js");
-      runtimeMod.markCloudflareWorkerRuntime();
-      runtimeMod.syncProcessEnvFromWorkerEnv(this.env);
-      this.syncEnv = runtimeMod.syncProcessEnvFromWorkerEnv;
-      this.runWithWorkerContext = runtimeMod.runWithWorkerContext;
-      this.setRuntimeState = runtimeMod.setWorkerRuntimeState;
-
+      markCloudflareWorkerRuntime();
+      syncProcessEnvFromWorkerEnv(this.env);
       this.setRuntimeState(this.getRuntimeContextObj());
 
       const [
@@ -196,7 +207,11 @@ export class ZuskoBackendDO extends DurableObject {
         queueHandlersMod.processQueueMessageWithIdempotency;
 
       try {
-        await dbMod.connectDB(2, 300);
+        await dbMod.connectDB(
+          2,
+          300,
+          this.env?.MONGO_URI || this.env?.MONGODB_URI || null
+        );
       } catch (err) {
         console.warn(
           "[ZuskoBackendDO] Initial MongoDB connect deferred:",
@@ -450,12 +465,16 @@ export class ZuskoBackendDO extends DurableObject {
 
 export default {
   async fetch(request, env, _ctx) {
+    markCloudflareWorkerRuntime();
+    syncProcessEnvFromWorkerEnv(env);
     const singletonId = env.ZUSKO_BACKEND_DO.idFromName("zusko-api-primary-v1");
     const stub = env.ZUSKO_BACKEND_DO.get(singletonId);
     return stub.fetch(request);
   },
 
   async queue(batch, env, ctx) {
+    markCloudflareWorkerRuntime();
+    syncProcessEnvFromWorkerEnv(env);
     const singletonId = env.ZUSKO_BACKEND_DO.idFromName("zusko-api-primary-v1");
     const stub = env.ZUSKO_BACKEND_DO.get(singletonId);
 

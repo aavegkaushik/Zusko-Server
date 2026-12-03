@@ -30,18 +30,58 @@ export function isCloudflareWorker() {
 
 /**
  * Mirrors Cloudflare Worker `env` string vars/secrets onto `process.env`
- * without altering runtime bindings.
+ * while normalizing trimmed keys and URI secrets cleanly.
  */
 export function syncProcessEnvFromWorkerEnv(workerEnv) {
   if (!workerEnv || typeof workerEnv !== "object") return;
   if (!globalThis.process) globalThis.process = { env: {} };
   if (!globalThis.process.env) globalThis.process.env = {};
 
-  for (const [key, value] of Object.entries(workerEnv)) {
-    if (typeof value === "string") {
-      globalThis.process.env[key] = value;
+  for (const [rawKey, value] of Object.entries(workerEnv)) {
+    if (typeof value !== "string") continue;
+    const key = rawKey.trim();
+    if (!key) continue;
+    const normalizedVal =
+      key === "MONGO_URI" || key === "MONGODB_URI" || key.endsWith("_URI")
+        ? value.trim()
+        : value;
+    globalThis.process.env[key] = normalizedVal;
+  }
+}
+
+/**
+ * Safely resolves an environment variable from Worker `env` bindings first,
+ * then `process.env` (with trimmed key fallback for local `.env` edge cases).
+ */
+export function getNormalizedEnvVar(name) {
+  const target = String(name || "").trim();
+  if (!target) return "";
+
+  const workerEnv = activeWorkerRuntime.env || runtimeStorage.getStore()?.env;
+  if (workerEnv && typeof workerEnv === "object") {
+    if (typeof workerEnv[target] === "string" && workerEnv[target].trim()) {
+      return workerEnv[target].trim();
+    }
+    for (const [k, v] of Object.entries(workerEnv)) {
+      if (k.trim() === target && typeof v === "string" && v.trim()) {
+        return v.trim();
+      }
     }
   }
+
+  const procEnv = globalThis.process?.env;
+  if (procEnv && typeof procEnv === "object") {
+    if (typeof procEnv[target] === "string" && procEnv[target].trim()) {
+      return procEnv[target].trim();
+    }
+    for (const [k, v] of Object.entries(procEnv)) {
+      if (k.trim() === target && typeof v === "string" && v.trim()) {
+        return v.trim();
+      }
+    }
+  }
+
+  return "";
 }
 
 export function setWorkerRuntimeState(partialState = {}) {
