@@ -1,18 +1,33 @@
 import redisClient, { isRedisReady } from "../config/redis.js";
 import logger from "../utils/logger.js";
+import { isCloudflareWorker } from "../utils/runtime.js";
 
 // In-memory fallback map for when Redis is unavailable
 const memoryFallbackStore = new Map();
 
-// Periodic cleanup for memory store
-setInterval(() => {
-  const now = Date.now();
+function sweepExpiredMemoryKeys(now = Date.now()) {
   for (const [key, record] of memoryFallbackStore.entries()) {
     if (record.resetTime <= now) {
       memoryFallbackStore.delete(key);
     }
   }
-}, 60000);
+}
+
+// Periodic cleanup in long-lived Node servers only (Workers forbid global timers)
+if (!isCloudflareWorker()) {
+  const timer = setInterval(() => {
+    sweepExpiredMemoryKeys();
+  }, 60000);
+  if (timer.unref) timer.unref();
+}
+
+const resolveClientIp = (req) => {
+  const cfIp = req.headers?.["cf-connecting-ip"];
+  if (typeof cfIp === "string" && cfIp.trim()) return cfIp.trim();
+  const xff = req.headers?.["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) return xff.split(",")[0].trim();
+  return req.ip || "global";
+};
 
 /**
  * Creates a rate limiter middleware backed by Redis, with in-memory fallback.
@@ -28,7 +43,7 @@ export const createRedisRateLimiter = ({
   windowSeconds = 60,
   max = 60,
   message = "Too many requests. Please try again later.",
-  keyGenerator = (req) => req.ip || "global",
+  keyGenerator = resolveClientIp,
 }) => {
   return async (req, res, next) => {
     try {
@@ -66,6 +81,9 @@ export const createRedisRateLimiter = ({
 
       // Fallback: In-memory store
       const now = Date.now();
+      if (memoryFallbackStore.size > 250) {
+        sweepExpiredMemoryKeys(now);
+      }
       const existing = memoryFallbackStore.get(key);
 
       if (!existing || existing.resetTime <= now) {
@@ -101,7 +119,7 @@ export const otpSendLimiter = createRedisRateLimiter({
   message: "Too many OTP requests. Please wait a few minutes before trying again.",
   keyGenerator: (req) => {
     const email = (req.body?.email || "").toLowerCase().trim();
-    const ip = req.ip || "ip";
+    const ip = resolveClientIp(req);
     return email ? `email:${email}` : `ip:${ip}`;
   },
 });
@@ -113,7 +131,7 @@ export const authLoginLimiter = createRedisRateLimiter({
   message: "Too many login attempts. Please try again after 10 minutes.",
   keyGenerator: (req) => {
     const email = (req.body?.email || "").toLowerCase().trim();
-    const ip = req.ip || "ip";
+    const ip = resolveClientIp(req);
     return email ? `email:${email}` : `ip:${ip}`;
   },
 });
@@ -123,5 +141,5 @@ export const paymentLimiter = createRedisRateLimiter({
   windowSeconds: 60, // 1 minute
   max: 20, // 20 requests per minute
   message: "Payment request limit reached. Please wait a moment before trying again.",
-  keyGenerator: (req) => req.user?._id?.toString() || req.ip || "user",
+  keyGenerator: (req) => req.user?._id?.toString() || resolveClientIp(req),
 });

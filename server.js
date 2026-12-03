@@ -1,14 +1,23 @@
+import http from "http";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import helmet from "helmet";
 import hpp from "hpp";
 import compression from "compression";
+import cookieParser from "cookie-parser";
 import mongoose from "mongoose";
 
 import connectDB, { isDBConnected } from "./config/db.js";
 import { isRedisReady, getRedisClient } from "./config/redis.js";
 import logger from "./utils/logger.js";
+import {
+  initRiderSocket,
+  closeRiderSocket,
+  getRiderIOStatus,
+  getAllowedOrigins,
+} from "./socket/riderSocket.js";
+import { isCloudflareWorker } from "./utils/runtime.js";
 
 import authRoutes from "./routes/auth.routes.js";
 import orderRoutes from "./routes/order.routes.js";
@@ -20,6 +29,9 @@ import careerRoutes from "./routes/career.routes.js";
 import businessLeadRoutes from "./routes/businessLead.routes.js";
 import couponRoutes from "./routes/coupon.routes.js";
 import pricingRoutes from "./routes/pricing.routes.js";
+import riderAuthRoutes from "./routes/riderAuth.routes.js";
+import riderRoutes from "./routes/rider.routes.js";
+import adminRiderRoutes from "./routes/adminRider.routes.js";
 
 import { generalLimiter } from "./middleware/rateLimiter.js";
 import errorHandler from "./middleware/error.middleware.js";
@@ -27,13 +39,18 @@ import requestTimeoutMiddleware from "./middleware/timeout.middleware.js";
 import { protect, verifyAdmin } from "./middleware/auth.middleware.js";
 import { createCoupon } from "./controllers/coupon.controller.js";
 
-dotenv.config();
+if (!isCloudflareWorker()) {
+  dotenv.config();
+}
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Configure secure reverse proxy trust for local Nginx topology (127.0.0.1 / ::1)
-app.set("trust proxy", process.env.TRUST_PROXY || "loopback");
+// Configure secure reverse proxy trust for local Nginx topology (or single Cloudflare proxy hop)
+app.set(
+  "trust proxy",
+  isCloudflareWorker() ? 1 : process.env.TRUST_PROXY || "loopback"
+);
 
 // Request timeout middleware: terminates hanging connections under high concurrency
 app.use(requestTimeoutMiddleware(30000));
@@ -41,31 +58,44 @@ app.use(requestTimeoutMiddleware(30000));
 // Security & Parsing Middleware
 app.use(
   cors({
-    origin: [
-      "http://localhost:5173",
-      "http://localhost:5174",
-      "https://zusko.in",
-      "https://www.zusko.in",
-    ],
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (getAllowedOrigins().includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
     credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "X-CSRF-Token",
+      "Idempotency-Key",
+      "X-Request-Id",
+    ],
+    exposedHeaders: ["X-RateLimit-Limit", "X-RateLimit-Remaining"],
   })
 );
 app.use(helmet());
 app.use(hpp());
+app.use(cookieParser());
 
-// HTTP Response Compression
-app.use(
-  compression({
-    filter: (req, res) => {
-      if (req.headers["x-no-compression"]) {
-        return false;
-      }
-      return compression.filter(req, res);
-    },
-    level: 6,
-    threshold: 1024,
-  })
-);
+// HTTP Response Compression (Edge proxy handles compression in Cloudflare Workers)
+if (!isCloudflareWorker()) {
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (req.headers["x-no-compression"]) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+      level: 6,
+      threshold: 1024,
+    })
+  );
+}
 
 // Body Parsing with memory exhaustion protection
 const maxBodySize = process.env.MAX_BODY_SIZE || "2mb";
@@ -90,24 +120,39 @@ app.use("/version", (req, res) => {
 });
 
 // Resilient Health Check Endpoints (Non-blocking O(1) checks)
-const healthHandler = (req, res) => {
+const healthHandler = async (req, res) => {
+  if (isCloudflareWorker() && !isDBConnected()) {
+    try {
+      await connectDB(1, 200);
+    } catch {
+      // Allow degraded health JSON when DB is unreachable
+    }
+  }
+
   const dbStatus = isDBConnected() ? "connected" : "disconnected";
   const redisStatus = isRedisReady() ? "connected" : "disconnected";
-  const mem = process.memoryUsage();
+  const mem =
+    typeof process.memoryUsage === "function"
+      ? process.memoryUsage()
+      : { heapUsed: 0, heapTotal: 0, rss: 0 };
+  const uptimeSeconds =
+    typeof process.uptime === "function" ? Math.floor(process.uptime()) : 0;
 
   res.status(200).json({
     status: isDBConnected() ? "healthy" : "degraded",
-    uptime: Math.floor(process.uptime()),
+    runtime: isCloudflareWorker() ? "cloudflare-workers" : "nodejs",
+    uptime: uptimeSeconds,
     timestamp: new Date().toISOString(),
-    pid: process.pid,
+    pid: process.pid || 0,
     memory: {
-      heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
-      heapTotalMB: Math.round(mem.heapTotal / 1024 / 1024),
-      rssMB: Math.round(mem.rss / 1024 / 1024),
+      heapUsedMB: Math.round((mem.heapUsed || 0) / 1024 / 1024),
+      heapTotalMB: Math.round((mem.heapTotal || 0) / 1024 / 1024),
+      rssMB: Math.round((mem.rss || 0) / 1024 / 1024),
     },
     services: {
       database: dbStatus,
       redis: redisStatus,
+      socketIo: getRiderIOStatus(),
     },
   });
 };
@@ -115,7 +160,24 @@ const healthHandler = (req, res) => {
 app.get("/health", healthHandler);
 app.get("/api/health", healthHandler);
 
-// Customer API Routes
+// Ensure MongoDB stays connected across DO idle evictions or transient disconnects
+app.use("/api", async (req, res, next) => {
+  if (isCloudflareWorker() && !isDBConnected()) {
+    try {
+      await connectDB(2, 300);
+    } catch (dbErr) {
+      logger.error(`Worker DB reconnect failed: ${dbErr.message}`);
+      return res.status(503).json({
+        success: false,
+        code: "DATABASE_UNAVAILABLE",
+        message: "Database connection unavailable. Please try again shortly.",
+      });
+    }
+  }
+  return next();
+});
+
+// Customer, Rider & Admin API Routes
 app.use("/api", generalLimiter);
 app.use("/api/auth", authRoutes);
 app.use("/api/user", userRoutes);
@@ -127,6 +189,9 @@ app.use("/api/security", securityRoutes);
 app.use("/api/coupons", couponRoutes);
 app.use("/api/pricing", pricingRoutes);
 app.use("/api/business-leads", businessLeadRoutes);
+app.use("/api/rider/auth", riderAuthRoutes);
+app.use("/api/rider", riderRoutes);
+app.use("/api/admin", adminRiderRoutes);
 
 // Root Admin Route
 app.post("/", protect, verifyAdmin, createCoupon);
@@ -142,7 +207,10 @@ const startServer = async () => {
   try {
     await connectDB();
 
-    server = app.listen(PORT, () => {
+    const httpServer = http.createServer(app);
+    initRiderSocket(httpServer);
+
+    server = httpServer.listen(PORT, () => {
       logger.info(`Server running on port ${PORT} [PID: ${process.pid}]`);
       // Zero-downtime cluster ready signal to PM2
       if (process.send) {
@@ -174,6 +242,7 @@ const gracefulShutdown = async (signal) => {
   forceExitTimer.unref();
 
   try {
+    await closeRiderSocket();
     if (server) {
       await new Promise((resolve, reject) => {
         server.close((err) => {
@@ -203,28 +272,33 @@ const gracefulShutdown = async (signal) => {
   }
 };
 
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+if (!isCloudflareWorker()) {
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-// Global Process Crash Immunity Handlers
-process.on("uncaughtException", (err) => {
-  logger.error("FATAL: Uncaught Exception caught at process level:", {
-    name: err.name,
-    message: err.message,
-    stack: err.stack,
+  // Global Process Crash Immunity Handlers
+  process.on("uncaughtException", (err) => {
+    logger.error("FATAL: Uncaught Exception caught at process level:", {
+      name: err.name,
+      message: err.message,
+      stack: err.stack,
+    });
+    // Gracefully drain and exit so PM2 cluster restarts the worker cleanly
+    gracefulShutdown("uncaughtException");
   });
-  // Gracefully drain and exit so PM2 cluster restarts the worker cleanly
-  gracefulShutdown("uncaughtException");
-});
 
-process.on("unhandledRejection", (reason) => {
-  logger.error("Unhandled Rejection caught at process level:", {
-    reason: reason instanceof Error ? reason.message : reason,
-    stack: reason instanceof Error ? reason.stack : undefined,
+  process.on("unhandledRejection", (reason) => {
+    logger.error("Unhandled Rejection caught at process level:", {
+      reason: reason instanceof Error ? reason.message : reason,
+      stack: reason instanceof Error ? reason.stack : undefined,
+    });
+    // Do NOT terminate process on unhandled rejection: protect all active requests
   });
-  // Do NOT terminate process on unhandled rejection: protect all active requests
-});
 
-startServer();
+  if (process.env.DISABLE_AUTO_START !== "true") {
+    startServer();
+  }
+}
 
+export { app };
 export default app;

@@ -1,10 +1,14 @@
 import mongoose from "mongoose";
 import logger from "../utils/logger.js";
 import dotenv from "dotenv";
+import { isCloudflareWorker } from "../utils/runtime.js";
 
-dotenv.config();
+if (!isCloudflareWorker()) {
+  dotenv.config();
+}
 
 let isConnected = false;
+let connectInFlight = null;
 
 const parseEnvInt = (val, defaultVal) => {
   const parsed = parseInt(val, 10);
@@ -16,35 +20,54 @@ export const connectDB = async (retries = 5, retryDelayMs = 2000) => {
     return mongoose.connection;
   }
 
-  const mongoUri = process.env.MONGO_URI;
-  if (!mongoUri) {
-    throw new Error("MONGO_URI is not defined in environment variables");
+  if (connectInFlight) {
+    return connectInFlight;
   }
 
-  const options = {
-    maxPoolSize: parseEnvInt(process.env.MONGO_MAX_POOL_SIZE, 100), // Scaled to 100 for high concurrency
-    minPoolSize: parseEnvInt(process.env.MONGO_MIN_POOL_SIZE, 10), // Pre-warmed connections to absorb traffic spikes
-    maxIdleTimeMS: 30000, // Reclaim connections idle for 30s
-    waitQueueTimeoutMS: 10000, // Fail fast after 10s queue wait instead of hanging indefinitely
-    serverSelectionTimeoutMS: 5000,
-    socketTimeoutMS: 45000,
-    family: 4, // IPv4
+  const runConnect = async () => {
+    const mongoUri = process.env.MONGO_URI;
+    if (!mongoUri) {
+      throw new Error("MONGO_URI is not defined in environment variables");
+    }
+
+    const inWorker = isCloudflareWorker();
+    const maxAttempts = inWorker ? Math.min(retries, 2) : retries;
+    const delayMs = inWorker ? 500 : retryDelayMs;
+
+    const options = {
+      maxPoolSize: parseEnvInt(process.env.MONGO_MAX_POOL_SIZE, inWorker ? 5 : 100),
+      minPoolSize: parseEnvInt(process.env.MONGO_MIN_POOL_SIZE, inWorker ? 1 : 10),
+      maxIdleTimeMS: inWorker ? 60000 : 30000,
+      waitQueueTimeoutMS: 10000,
+      serverSelectionTimeoutMS: inWorker ? 8000 : 5000,
+      socketTimeoutMS: inWorker ? 30000 : 45000,
+      ...(inWorker ? {} : { family: 4 }),
+    };
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const conn = await mongoose.connect(mongoUri, options);
+        isConnected = true;
+        logger.info(
+          `MongoDB connected: ${conn.connection.host} (pool: ${options.minPoolSize}-${options.maxPoolSize})`
+        );
+        return conn.connection || mongoose.connection;
+      } catch (error) {
+        logger.error(
+          `MongoDB connection attempt ${attempt}/${maxAttempts} failed: ${error.message}`
+        );
+        if (attempt === maxAttempts) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
   };
 
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    try {
-      const conn = await mongoose.connect(mongoUri, options);
-      isConnected = true;
-      logger.info(`MongoDB connected: ${conn.connection.host} (pool: ${options.minPoolSize}-${options.maxPoolSize})`);
-      return conn.connection || mongoose.connection;
-    } catch (error) {
-      logger.error(`MongoDB connection attempt ${attempt}/${retries} failed: ${error.message}`);
-      if (attempt === retries) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-    }
-  }
+  connectInFlight = runConnect().finally(() => {
+    connectInFlight = null;
+  });
+  return connectInFlight;
 };
 
 // CRITICAL: Prevent unhandled EventEmitter 'error' crash

@@ -5,13 +5,46 @@ import User from "../models/user.model.js";
 import Order from "../models/order.model.js";
 import { delCache, delCachePattern, setCache, getCache } from "../utils/cache.js";
 import { sendTelegramAlert } from "../services/telegramService.js";
+import {
+  verifyRazorpayWebhookSignature,
+  reconcileRiderRazorpayWebhook,
+} from "../services/riderPaymentService.js";
 import dotenv from "dotenv";
-dotenv.config();
+import { isCloudflareWorker } from "../utils/runtime.js";
 
-export const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || "rzp_live_TmBfYepQWFHBhS",
-  key_secret: process.env.RAZORPAY_KEY_SECRET || process.env.VITE_RAZORPAY_KEY_SECRET || "dummy_secret",
-});
+if (!isCloudflareWorker()) {
+  dotenv.config();
+}
+
+let cachedRazorpayInstance = null;
+let cachedRazorpayKeySignature = "";
+
+export function getRazorpayInstance() {
+  const keyId = process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || "";
+  const keySecret =
+    process.env.RAZORPAY_KEY_SECRET || process.env.VITE_RAZORPAY_KEY_SECRET || "";
+  if (!keyId || !keySecret) {
+    throw new Error("RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be configured.");
+  }
+  const sig = `${keyId}:${keySecret.slice(0, 6)}`;
+  if (!cachedRazorpayInstance || cachedRazorpayKeySignature !== sig) {
+    cachedRazorpayInstance = new Razorpay({
+      key_id: keyId,
+      key_secret: keySecret,
+    });
+    cachedRazorpayKeySignature = sig;
+  }
+  return cachedRazorpayInstance;
+}
+
+export const razorpay = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      return getRazorpayInstance()[prop];
+    },
+  }
+);
 
 export const refundPayment = async (order) => {
   try {
@@ -330,18 +363,44 @@ export const handleRazorpayWebhook = async (req, res) => {
 
     const payload = req.rawBody ? req.rawBody.toString() : JSON.stringify(req.body);
 
-    const expectedSignature = crypto
-      .createHmac("sha256", webhookSecret)
-      .update(payload)
-      .digest("hex");
-
-    if (expectedSignature !== signature) {
+    if (!verifyRazorpayWebhookSignature(payload, signature)) {
       console.error("Invalid Razorpay webhook signature.");
       return res.status(400).json({ success: false, message: "Invalid signature" });
     }
 
     const event = req.body;
     console.log("Razorpay Webhook Event Received:", event?.event);
+
+    // Delegate Rider UPI QR / cashless doorstep collection webhooks cleanly
+    try {
+      const riderWebhookResult = await reconcileRiderRazorpayWebhook({
+        event,
+        eventId: req.headers["x-razorpay-event-id"] || "",
+      });
+
+      if (riderWebhookResult?.handledRiderCollection) {
+        if (riderWebhookResult.mismatch) {
+          return res.status(400).json({
+            success: false,
+            code: "PAYMENT_AMOUNT_MISMATCH",
+            message: riderWebhookResult.message,
+          });
+        }
+        return res.status(riderWebhookResult.status || 200).json({
+          success: true,
+          status: "ok",
+          riderCollection: true,
+          duplicate: Boolean(riderWebhookResult.duplicate),
+          refundRequired: Boolean(riderWebhookResult.refundRequired),
+        });
+      }
+    } catch (riderHookErr) {
+      console.error("Rider QR webhook reconciliation error:", riderHookErr);
+      return res.status(500).json({
+        success: false,
+        message: "Failed to reconcile rider payment webhook.",
+      });
+    }
 
     if (event?.event === "payment.captured" || event?.event === "order.paid") {
       const paymentEntity = event?.payload?.payment?.entity;

@@ -1,0 +1,387 @@
+{
+  "info": {
+    "name": "Zusko Rider Operations & Auth API",
+    "_postman_id": "a7f5e1d0-9b3e-4b02-b853-zusko-rider-01",
+    "description": "End-to-end Postman collection for Admin Rider Management, Automatic Slot Allocation, Rider Auth (Argon2id + 12m JWT + Rotating Cookies + CSRF), Task Execution, and Razorpay Dynamic UPI QR Collection.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:5000" },
+    { "key": "adminJwt", "value": "" },
+    { "key": "riderAccessToken", "value": "" },
+    { "key": "csrfToken", "value": "" },
+    { "key": "riderId", "value": "ZRK10001" },
+    { "key": "assignmentId", "value": "" },
+    { "key": "taskId", "value": "" },
+    { "key": "orderId", "value": "" },
+    { "key": "collectionId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "1. Admin Rider Management",
+      "item": [
+        {
+          "name": "Create Rider",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminJwt}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Arjun Sharma\",\n  \"email\": \"arjun.rider@zusko.in\",\n  \"phone\": \"9876543210\",\n  \"profileImage\": \"https://cdn.zusko.in/riders/arjun.jpg\"\n}"
+            },
+            "url": "{{baseUrl}}/api/admin/riders"
+          }
+        },
+        {
+          "name": "List Riders",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{adminJwt}}" }],
+            "url": "{{baseUrl}}/api/admin/riders?page=1&limit=20"
+          }
+        },
+        {
+          "name": "Resend Rider Invitation OTP",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{adminJwt}}" }],
+            "url": "{{baseUrl}}/api/admin/riders/{{riderId}}/resend-invitation"
+          }
+        },
+        {
+          "name": "Approve Rider",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{adminJwt}}" }],
+            "url": "{{baseUrl}}/api/admin/riders/{{riderId}}/approve"
+          }
+        },
+        {
+          "name": "Request Rider Email Change",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminJwt}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"newEmail\": \"arjun.updated@zusko.in\"\n}"
+            },
+            "url": "{{baseUrl}}/api/admin/riders/{{riderId}}/change-email"
+          }
+        },
+        {
+          "name": "Verify Rider Email Change",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminJwt}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"otp\": \"123456\"\n}"
+            },
+            "url": "{{baseUrl}}/api/admin/riders/{{riderId}}/verify-email-change"
+          }
+        },
+        {
+          "name": "Preview Slot Assignment",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminJwt}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"date\": \"2026-12-01\",\n  \"slotId\": \"SLOT_09_12\",\n  \"operationType\": \"PICKUP\"\n}"
+            },
+            "url": "{{baseUrl}}/api/admin/rider-assignments/preview"
+          }
+        },
+        {
+          "name": "Create Slot Assignment",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminJwt}}" },
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "assign-slot-{{$guid}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"date\": \"2026-12-01\",\n  \"slotId\": \"SLOT_09_12\",\n  \"operationType\": \"PICKUP\"\n}"
+            },
+            "url": "{{baseUrl}}/api/admin/rider-assignments"
+          }
+        },
+        {
+          "name": "Reassign Slot Assignment",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminJwt}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"newRiderId\": \"ZRK10002\",\n  \"reason\": \"Vehicle breakdown reassignment\"\n}"
+            },
+            "url": "{{baseUrl}}/api/admin/rider-assignments/{{assignmentId}}/reassign"
+          }
+        },
+        {
+          "name": "Rider Fleet Analytics",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{adminJwt}}" }],
+            "url": "{{baseUrl}}/api/admin/rider-analytics"
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Rider Authentication",
+      "item": [
+        {
+          "name": "Stage A Step 0 - Send Activation OTP",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"{{riderId}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/activate/send-otp"
+          }
+        },
+        {
+          "name": "Stage A - Resend Activation OTP",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"{{riderId}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/activate/resend-otp"
+          }
+        },
+        {
+          "name": "Stage A Step 1 - Verify Activation OTP",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"{{riderId}}\",\n  \"otp\": \"123456\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/activate/verify-otp"
+          }
+        },
+        {
+          "name": "Stage A Step 2 - Complete Activation (Set Argon2id Password)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"{{riderId}}\",\n  \"activationToken\": \"PASTE_ACTIVATION_TOKEN\",\n  \"password\": \"ZuskoRider@2026\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/activate/set-password"
+          }
+        },
+        {
+          "name": "Stage B Step 1 - Login (Email + Password -> Returns challengeId ONLY)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"arjun.rider@zusko.in\",\n  \"password\": \"ZuskoRider@2026\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/login"
+          }
+        },
+        {
+          "name": "Stage B Step 2 - Verify Login OTP (Issues 12m JWT + Cookies)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"challengeId\": \"PASTE_CHALLENGE_ID\",\n  \"otp\": \"123456\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/login/verify-otp"
+          }
+        },
+        {
+          "name": "Stage B - Resend Login OTP",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"challengeId\": \"PASTE_CHALLENGE_ID\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/login/resend-otp"
+          }
+        },
+        {
+          "name": "Stage C Step 1 - Request Password Recovery OTP",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"arjun.rider@zusko.in\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/forgot-password"
+          }
+        },
+        {
+          "name": "Stage C Step 2 - Verify Recovery OTP (Issues resetToken)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"arjun.rider@zusko.in\",\n  \"otp\": \"123456\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/forgot-password/verify-otp"
+          }
+        },
+        {
+          "name": "Stage C Step 3 - Reset Password with OTP or resetToken",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"arjun.rider@zusko.in\",\n  \"otp\": \"123456\",\n  \"newPassword\": \"ZuskoNewPass@2026\"\n}"
+            },
+            "url": "{{baseUrl}}/api/rider/auth/reset-password"
+          }
+        },
+        {
+          "name": "Refresh Access Token (Rotating Cookie + CSRF)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "X-CSRF-Token", "value": "{{csrfToken}}" }],
+            "url": "{{baseUrl}}/api/rider/auth/refresh"
+          }
+        },
+        {
+          "name": "Get Rider Me",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/auth/me"
+          }
+        },
+        {
+          "name": "Logout All Devices",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/auth/logout-all"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Rider Operations & Payments",
+      "item": [
+        {
+          "name": "Start Shift",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/shift/start"
+          }
+        },
+        {
+          "name": "Rider Dashboard",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/dashboard"
+          }
+        },
+        {
+          "name": "List My Assigned Orders/Tasks",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/orders?page=1&limit=20"
+          }
+        },
+        {
+          "name": "Accept Task",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/tasks/{{taskId}}/accept"
+          }
+        },
+        {
+          "name": "Start Task",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/tasks/{{taskId}}/start"
+          }
+        },
+        {
+          "name": "Arrive at Customer",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{riderAccessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": { "mode": "raw", "raw": "{ \"latitude\": 28.6139, \"longitude\": 77.209 }" },
+            "url": "{{baseUrl}}/api/rider/tasks/{{taskId}}/arrive"
+          }
+        },
+        {
+          "name": "Generate Dynamic Razorpay UPI QR",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{riderAccessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"taskId\": \"{{taskId}}\",\n  \"orderId\": \"{{orderId}}\"\n}" },
+            "url": "{{baseUrl}}/api/rider/payments/qr"
+          }
+        },
+        {
+          "name": "Poll QR Collection Status",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{riderAccessToken}}" }],
+            "url": "{{baseUrl}}/api/rider/payments/{{collectionId}}/status"
+          }
+        },
+        {
+          "name": "Complete Task",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{riderAccessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"confirmationDetails\": { \"customerSigned\": true }\n}" },
+            "url": "{{baseUrl}}/api/rider/tasks/{{taskId}}/complete"
+          }
+        }
+      ]
+    }
+  ]
+}

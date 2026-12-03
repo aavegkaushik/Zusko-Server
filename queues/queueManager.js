@@ -2,10 +2,17 @@ import { Queue } from "bullmq";
 import redisClient, { isRedisReady } from "../config/redis.js";
 import logger from "../utils/logger.js";
 import dotenv from "dotenv";
+import { isCloudflareWorker, scheduleBackgroundTask } from "../utils/runtime.js";
 
-dotenv.config();
+if (!isCloudflareWorker()) {
+  dotenv.config();
+}
 
 const REDIS_URL = process.env.REDIS_URL || "redis://127.0.0.1:6379";
+const SHOULD_INIT_QUEUES =
+  !isCloudflareWorker() &&
+  process.env.REDIS_ENABLED !== "false" &&
+  process.env.NODE_ENV !== "test";
 
 // Default job options
 const DEFAULT_JOB_OPTIONS = {
@@ -51,27 +58,31 @@ const attachQueueErrorHandler = (queue, queueName) => {
   });
 };
 
-try {
-  emailQueue = new Queue("zusko-user-email", {
-    connection: queueConnectionOptions,
-    defaultJobOptions: DEFAULT_JOB_OPTIONS,
-  });
+if (!SHOULD_INIT_QUEUES) {
+  logger.info("BullMQ queues skipped in serverless/no-Redis mode; using async fallback handlers.");
+} else {
+  try {
+    emailQueue = new Queue("zusko-user-email", {
+      connection: queueConnectionOptions,
+      defaultJobOptions: DEFAULT_JOB_OPTIONS,
+    });
 
-  notificationQueue = new Queue("zusko-user-notification", {
-    connection: queueConnectionOptions,
-    defaultJobOptions: DEFAULT_JOB_OPTIONS,
-  });
+    notificationQueue = new Queue("zusko-user-notification", {
+      connection: queueConnectionOptions,
+      defaultJobOptions: DEFAULT_JOB_OPTIONS,
+    });
 
-  invoiceQueue = new Queue("zusko-user-invoice", {
-    connection: queueConnectionOptions,
-    defaultJobOptions: DEFAULT_JOB_OPTIONS,
-  });
+    invoiceQueue = new Queue("zusko-user-invoice", {
+      connection: queueConnectionOptions,
+      defaultJobOptions: DEFAULT_JOB_OPTIONS,
+    });
 
-  attachQueueErrorHandler(emailQueue, "EmailQueue");
-  attachQueueErrorHandler(notificationQueue, "NotificationQueue");
-  attachQueueErrorHandler(invoiceQueue, "InvoiceQueue");
-} catch (err) {
-  logger.error(`Error initializing queues: ${err.message}`);
+    attachQueueErrorHandler(emailQueue, "EmailQueue");
+    attachQueueErrorHandler(notificationQueue, "NotificationQueue");
+    attachQueueErrorHandler(invoiceQueue, "InvoiceQueue");
+  } catch (err) {
+    logger.error(`Error initializing queues: ${err.message}`);
+  }
 }
 
 /**
@@ -91,9 +102,11 @@ export const dispatchJob = async (queue, jobName, data, fallbackFn = null, jobOp
   // Graceful fallback: run directly in background if fallback provided
   if (typeof fallbackFn === "function") {
     try {
-      Promise.resolve(fallbackFn(data)).catch((fallbackErr) => {
-        logger.error(`Fallback execution failed for [${jobName}]: ${fallbackErr.message}`);
-      });
+      scheduleBackgroundTask(
+        Promise.resolve(fallbackFn(data)).catch((fallbackErr) => {
+          logger.error(`Fallback execution failed for [${jobName}]: ${fallbackErr.message}`);
+        })
+      );
       return { success: true, fallback: true };
     } catch (fallbackErr) {
       logger.error(`Fallback synchronous error for [${jobName}]: ${fallbackErr.message}`);

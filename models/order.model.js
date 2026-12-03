@@ -102,6 +102,7 @@ const ItemSchema = new Schema(
 // === Update: include all statuses used by routes ===
 const STATUS_ENUM = [
   "pending",
+  "accepted",
   "picked-up",
   "in-progress",
   "ready-for-delivery",
@@ -163,11 +164,31 @@ const OrderSchema = new Schema(
     pickup: {
       date: String,
       time: String,
+      slotId: {
+        type: String,
+        default: "",
+      },
       isCustomSlot: {
         type: Boolean,
         default: false,
       },
       customTime: {
+        type: String,
+        default: "",
+      },
+    },
+
+    delivery: {
+      date: {
+        type: String,
+        default: "",
+        index: true,
+      },
+      time: {
+        type: String,
+        default: "",
+      },
+      slotId: {
         type: String,
         default: "",
       },
@@ -324,6 +345,14 @@ customSlotFee: {
     estimatedDelivery: Date,
     invoiceUrl: String,
 
+    // Razorpay QR metadata (shared with Vendor Backend Order schema)
+    qrId: { type: String, unique: true, sparse: true, index: true },
+    qrGeneratedAt: { type: Date, default: null },
+    qrLink: { type: String, default: null },
+    qrExpiresAt: { type: Date, default: null },
+    paidAt: { type: Date, default: null },
+    acceptedAt: { type: Date, default: null },
+
     // === Use canonical enum that matches your routes ===
     status: {
       type: String,
@@ -333,7 +362,26 @@ customSlotFee: {
     },
 
     pickedAt: { type: Date },
+    pickedUpAt: { type: Date },
     deliveredAt: { type: Date },
+
+    pickupInspection: {
+      status: {
+        type: String,
+        enum: ["NOT_STARTED", "IN_PROGRESS", "COMPLETED", "INCOMPLETE", "EXCEPTION_REVIEW"],
+        default: "NOT_STARTED",
+      },
+      totalGarments: { type: Number, default: 0 },
+      completedGarments: { type: Number, default: 0 },
+      totalPhotos: { type: Number, default: 0 },
+      customerConsentConfirmed: { type: Boolean, default: false },
+      customerConsentAt: { type: Date, default: null },
+      exceptionApproved: { type: Boolean, default: false },
+      exceptionReason: { type: String, default: "" },
+      exceptionApprovedBy: { type: Schema.Types.ObjectId, default: null },
+      exceptionApprovedAt: { type: Date, default: null },
+      lastUpdatedAt: { type: Date, default: null },
+    },
 
     pickupPartner: {
       partnerId: {

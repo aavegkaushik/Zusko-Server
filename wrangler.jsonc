@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "zusko-api",
+  "main": "src/cf-worker.js",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "nodejs_compat_populate_process_env",
+    "enable_nodejs_http_server_modules"
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "NODE_ENV": "production",
+    "REDIS_ENABLED": "false",
+    "DISABLE_AUTO_START": "true",
+    "CF_WORKER": "1",
+    "MAX_BODY_SIZE": "2mb",
+    "MONGO_MAX_POOL_SIZE": "5",
+    "MONGO_MIN_POOL_SIZE": "1",
+    "ALLOWED_ORIGINS": "https://zusko.in,https://www.zusko.in,https://rider.zusko.in,https://admin.zusko.in,https://business.zusko.in,https://adminzusko.vercel.app"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ZUSKO_BACKEND_DO",
+        "class_name": "ZuskoBackendDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "ZuskoBackendDO"
+      ]
+    }
+  ]
+}

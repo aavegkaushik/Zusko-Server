@@ -57,6 +57,19 @@ const errorHandler = (err, req, res, next) => {
     });
   }
 
+  // Handle Multer upload errors (400)
+  if (err.name === "MulterError") {
+    const msg =
+      err.code === "LIMIT_FILE_SIZE"
+        ? "Uploaded image exceeds the maximum allowed size limit (8 MB)."
+        : err.message || "File upload error.";
+    return res.status(400).json({
+      success: false,
+      code: err.code || "FILE_UPLOAD_ERROR",
+      message: msg,
+    });
+  }
+
   // Handle JWT Errors (401)
   if (err.name === "JsonWebTokenError" || err.name === "TokenExpiredError") {
     return res.status(401).json({
@@ -84,6 +97,7 @@ const errorHandler = (err, req, res, next) => {
 
   return res.status(statusCode).json({
     success: false,
+    ...(err.code ? { code: err.code } : {}),
     message: clientMessage,
   });
 };

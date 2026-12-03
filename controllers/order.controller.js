@@ -19,6 +19,8 @@ import {
 import mongoose from "mongoose";
 import crypto from "crypto";
 import { refundPayment, razorpay } from "./payment.controller.js";
+import RiderOrderTask from "../models/RiderOrderTask.js";
+import { cancelPendingRiderPaymentCollections } from "../services/riderPaymentService.js";
 import logger from "../utils/logger.js";
 
 
@@ -470,6 +472,31 @@ export const cancelOrder = async (req, res) => {
     }
 
     await order.save();
+
+    // Cancel open rider logistics tasks & any uncollected dynamic payment QRs for this order
+    try {
+      await RiderOrderTask.updateMany(
+        {
+          orderId: order._id,
+          taskStatus: { $in: ["ASSIGNED", "ACCEPTED", "STARTED", "ARRIVED"] },
+        },
+        {
+          $set: {
+            taskStatus: "CANCELLED",
+            cancelledAt: new Date(),
+            failureReason: note,
+          },
+        }
+      );
+      await cancelPendingRiderPaymentCollections({
+        orderId: order._id,
+        reason: note,
+      });
+    } catch (riderCleanupErr) {
+      logger?.warn?.(
+        `Rider COP cleanup on order ${order._id} cancellation failed: ${riderCleanupErr.message}`
+      );
+    }
 
     // Invalidate tracking cache on cancellation
     await delCache(`tracking:${req.params.id}`);

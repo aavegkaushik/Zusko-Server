@@ -2,9 +2,12 @@
 .env
 .env.*
 !.env.example
+.dev.vars
+.dev.vars.*
 
 # Dependencies
 node_modules/
+.wrangler/
 
 # Logs
 logs/
