@@ -26,10 +26,15 @@ const BASE_ALLOWED_ORIGINS = [
   "https://zusko.in",
   "https://www.zusko.in",
   "https://rider.zusko.in",
+  "https://zusko-rider.pages.dev",
   "https://admin.zusko.in",
   "https://business.zusko.in",
   "https://adminzusko.vercel.app",
 ];
+
+function normalizeOrigin(origin) {
+  return typeof origin === "string" ? origin.trim().replace(/\/+$/, "").toLowerCase() : "";
+}
 
 export function getAllowedOrigins() {
   const extra = process.env.ALLOWED_ORIGINS
@@ -38,7 +43,21 @@ export function getAllowedOrigins() {
   const runtimeUrls = [process.env.FRONTEND_URL, process.env.ADMIN_URL, process.env.RIDER_APP_URL]
     .map((u) => (typeof u === "string" ? u.trim() : ""))
     .filter(Boolean);
-  return Array.from(new Set([...BASE_ALLOWED_ORIGINS, ...extra, ...runtimeUrls]));
+  return Array.from(
+    new Set([...BASE_ALLOWED_ORIGINS, ...extra, ...runtimeUrls].map((o) => o.replace(/\/+$/, "")))
+  );
+}
+
+export function isOriginAllowed(origin) {
+  const normalized = normalizeOrigin(origin);
+  if (!normalized) return true;
+  if (getAllowedOrigins().some((allowed) => normalizeOrigin(allowed) === normalized)) {
+    return true;
+  }
+  if (/^https:\/\/[a-z0-9-]+\.zusko-rider\.pages\.dev$/i.test(normalized)) {
+    return true;
+  }
+  return false;
 }
 
 export const SOCKET_ALLOWED_ORIGINS = getAllowedOrigins();
@@ -190,8 +209,7 @@ export function initRiderSocket(httpServer) {
   const io = new Server(httpServer, {
     cors: {
       origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (getAllowedOrigins().includes(origin)) {
+        if (!origin || isOriginAllowed(origin)) {
           return callback(null, true);
         }
         return callback(new Error(`Origin ${origin} not allowed by Socket.IO CORS`));

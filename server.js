@@ -17,6 +17,7 @@ import {
   closeRiderSocket,
   getRiderIOStatus,
   getAllowedOrigins,
+  isOriginAllowed,
 } from "./socket/riderSocket.js";
 import { isCloudflareWorker } from "./utils/runtime.js";
 
@@ -53,32 +54,60 @@ app.set(
   isCloudflareWorker() ? 1 : process.env.TRUST_PROXY || "loopback"
 );
 
+// Allowed frontend origins (explicit Rider + Customer + Admin origins + env overrides)
+const EXPLICIT_ALLOWED_ORIGINS = [
+  "https://zusko.in",
+  "https://www.zusko.in",
+  "https://rider.zusko.in",
+  "https://zusko-rider.pages.dev",
+  "https://admin.zusko.in",
+  "https://business.zusko.in",
+  "https://adminzusko.vercel.app",
+];
+
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    const normalized = String(origin).trim().replace(/\/+$/, "").toLowerCase();
+    const allowedSet = new Set(
+      [...EXPLICIT_ALLOWED_ORIGINS, ...getAllowedOrigins()].map((o) =>
+        o.trim().replace(/\/+$/, "").toLowerCase()
+      )
+    );
+    if (allowedSet.has(normalized) || isOriginAllowed(origin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "X-CSRF-Token",
+    "Idempotency-Key",
+    "X-Request-Id",
+    "X-Requested-With",
+    "Accept",
+    "Origin",
+  ],
+  exposedHeaders: ["X-RateLimit-Limit", "X-RateLimit-Remaining"],
+  optionsSuccessStatus: 204,
+  maxAge: 86400,
+};
+
+// Apply CORS & preflight handler FIRST so errors/timeouts/limiters never drop CORS headers
+app.use(cors(corsOptions));
+app.options("/{*path}", cors(corsOptions));
+
 // Request timeout middleware: terminates hanging connections under high concurrency
 app.use(requestTimeoutMiddleware(30000));
 
-// Security & Parsing Middleware
 app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      if (getAllowedOrigins().includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error(`Origin ${origin} not allowed by CORS`));
-    },
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: [
-      "Content-Type",
-      "Authorization",
-      "X-CSRF-Token",
-      "Idempotency-Key",
-      "X-Request-Id",
-    ],
-    exposedHeaders: ["X-RateLimit-Limit", "X-RateLimit-Remaining"],
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
   })
 );
-app.use(helmet());
 app.use(hpp());
 app.use(cookieParser());
 

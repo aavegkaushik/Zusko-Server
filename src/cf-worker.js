@@ -32,6 +32,71 @@ function extractWsToken(request, url) {
   return "";
 }
 
+const DEFAULT_CORS_ORIGINS = [
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://localhost:4173",
+  "http://127.0.0.1:5173",
+  "https://zusko.in",
+  "https://www.zusko.in",
+  "https://rider.zusko.in",
+  "https://zusko-rider.pages.dev",
+  "https://admin.zusko.in",
+  "https://business.zusko.in",
+  "https://adminzusko.vercel.app",
+];
+
+function isWorkerCorsOriginAllowed(origin, env) {
+  if (!origin) return false;
+  const normalized = String(origin).trim().replace(/\/+$/, "").toLowerCase();
+  const extra = String(env?.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim().replace(/\/+$/, "").toLowerCase())
+    .filter(Boolean);
+  const allowed = new Set([
+    ...DEFAULT_CORS_ORIGINS.map((o) => o.toLowerCase()),
+    ...extra,
+  ]);
+  if (allowed.has(normalized)) return true;
+  return /^https:\/\/[a-z0-9-]+\.zusko-rider\.pages\.dev$/i.test(normalized);
+}
+
+function buildCorsPreflightResponse(origin, env) {
+  const headers = new Headers();
+  if (origin && isWorkerCorsOriginAllowed(origin, env)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Vary", "Origin");
+    headers.set("Access-Control-Allow-Credentials", "true");
+    headers.set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+    headers.set(
+      "Access-Control-Allow-Headers",
+      "Content-Type,Authorization,X-CSRF-Token,Idempotency-Key,X-Request-Id,X-Requested-With,Accept,Origin"
+    );
+    headers.set("Access-Control-Expose-Headers", "X-RateLimit-Limit,X-RateLimit-Remaining");
+    headers.set("Access-Control-Max-Age", "86400");
+  }
+  return new Response(null, { status: 204, headers });
+}
+
+function attachCorsToResponse(response, origin, env) {
+  if (!origin || !isWorkerCorsOriginAllowed(origin, env)) {
+    return response;
+  }
+  if (response.headers.get("Access-Control-Allow-Origin")) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.set("Vary", "Origin");
+  headers.set("Access-Control-Allow-Credentials", "true");
+  headers.set("Access-Control-Expose-Headers", "X-RateLimit-Limit,X-RateLimit-Remaining");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export class ZuskoBackendDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -436,6 +501,7 @@ export class ZuskoBackendDO extends DurableObject {
 
   async fetch(request) {
     const url = new URL(request.url);
+    const origin = request.headers.get("Origin");
     const isWsUpgrade =
       request.headers.get("Upgrade")?.toLowerCase() === "websocket" &&
       (url.pathname === "/ws" || url.pathname === "/ws/logistics");
@@ -444,22 +510,43 @@ export class ZuskoBackendDO extends DurableObject {
       return this.handleWebSocketUpgrade(request, url);
     }
 
-    await this.ensureBootstrapped();
-    this.syncEnv?.(this.env);
+    // Answer CORS preflight immediately at edge DO level without waiting on MongoDB cold boot
+    if (request.method === "OPTIONS") {
+      return buildCorsPreflightResponse(origin, this.env);
+    }
 
-    const doExecContext = {
-      waitUntil: (promise) => this.ctx.waitUntil(promise),
-      passThroughOnException: () => {},
-    };
+    try {
+      await this.ensureBootstrapped();
+      this.syncEnv?.(this.env);
 
-    return this.runWithWorkerContext(this.getRuntimeContextObj(), () =>
-      this.handleAsNodeRequest(
-        { port: INTERNAL_PORT },
-        request,
-        this.env,
-        doExecContext
-      )
-    );
+      const doExecContext = {
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
+        passThroughOnException: () => {},
+      };
+
+      const res = await this.runWithWorkerContext(this.getRuntimeContextObj(), () =>
+        this.handleAsNodeRequest(
+          { port: INTERNAL_PORT },
+          request,
+          this.env,
+          doExecContext
+        )
+      );
+      return attachCorsToResponse(res, origin, this.env);
+    } catch (err) {
+      console.error("[ZuskoBackendDO] Unhandled fetch error:", err?.message || err);
+      const errRes = new Response(
+        JSON.stringify({
+          success: false,
+          message: "Temporary server error. Please retry.",
+        }),
+        {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
+      return attachCorsToResponse(errRes, origin, this.env);
+    }
   }
 }
 
