@@ -211,6 +211,11 @@ async function sendViaCloudflareSmtps({ to, subject, html, from }) {
   }
 }
 
+export const getRiderMailFrom = () => {
+  const configured = String(process.env.RIDER_MAIL_FROM || "").trim();
+  return configured || "Zusko Rider <admin@zusko.in>";
+};
+
 export const sendEmail = async ({ to, subject, html, from }) => {
   if (isCloudflareWorker()) {
     if (process.env.BREVO_API_KEY) {

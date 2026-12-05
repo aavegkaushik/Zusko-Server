@@ -2,7 +2,7 @@ import crypto from "crypto";
 import Rider from "../models/Rider.js";
 import RiderOtpChallenge from "../models/RiderOtpChallenge.js";
 import { logRiderActivity } from "./riderAuditService.js";
-import { sendEmail } from "../utils/sendEmail.js";
+import { sendEmail, getRiderMailFrom } from "../utils/sendEmail.js";
 import {
   generateRiderActivationOtpEmail,
   generateRiderLoginOtpEmail,
@@ -138,15 +138,16 @@ export function extractRequestDeviceMeta(req) {
 }
 
 async function deliverEmailStrict({ to, subject, html }) {
+  const from = getRiderMailFrom();
   if (process.env.NODE_ENV === "test" && testEmailSender) {
-    return await testEmailSender({ to, subject, html });
+    return await testEmailSender({ to, from, subject, html });
   }
   if (!isSmtpConfigured()) {
     throw new Error(
       "SMTP configuration is incomplete. Ensure SMTP_HOST, SMTP_USER, and SMTP_PASS are set."
     );
   }
-  return await sendEmail({ to, subject, html });
+  return await sendEmail({ to, from, subject, html });
 }
 
 /**

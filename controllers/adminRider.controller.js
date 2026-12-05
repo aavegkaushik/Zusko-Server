@@ -28,7 +28,7 @@ import {
   resolveRiderByIdentifier,
   resolveAssignmentByIdentifier,
 } from "../services/slotAssignmentService.js";
-import { sendEmail } from "../utils/sendEmail.js";
+import { sendEmail, getRiderMailFrom } from "../utils/sendEmail.js";
 import {
   generateRiderInvitationEmail,
   generateRiderPasswordResetEmail,
@@ -880,6 +880,7 @@ export async function resetRiderPasswordByAdmin(req, res) {
     try {
       await sendEmail({
         to: rider.email,
+        from: getRiderMailFrom(),
         subject: `Zusko Rider Password Reset Required (${rider.riderId})`,
         html: generateRiderPasswordResetEmail({
           name: rider.name,

@@ -19,6 +19,7 @@
     "MAX_BODY_SIZE": "2mb",
     "MONGO_MAX_POOL_SIZE": "5",
     "MONGO_MIN_POOL_SIZE": "1",
+    "RIDER_MAIL_FROM": "Zusko Rider <admin@zusko.in>",
     "ALLOWED_ORIGINS": "https://zusko.in,https://www.zusko.in,https://rider.zusko.in,https://zusko-rider.pages.dev,https://admin.zusko.in,https://business.zusko.in,https://adminzusko.vercel.app"
   },
   "durable_objects": {
