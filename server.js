@@ -16,9 +16,15 @@ import {
   initRiderSocket,
   closeRiderSocket,
   getRiderIOStatus,
-  getAllowedOrigins,
-  isOriginAllowed,
 } from "./socket/riderSocket.js";
+import {
+  CORS_ALLOWED_METHODS,
+  CORS_ALLOWED_HEADERS,
+  CORS_EXPOSED_HEADERS,
+  CORS_MAX_AGE_SECONDS,
+  isTrustedCorsOrigin,
+  mergeVaryOrigin,
+} from "./utils/cors.js";
 import { isCloudflareWorker } from "./utils/runtime.js";
 
 import authRoutes from "./routes/auth.routes.js";
@@ -54,47 +60,32 @@ app.set(
   isCloudflareWorker() ? 1 : process.env.TRUST_PROXY || "loopback"
 );
 
-// Allowed frontend origins (explicit Rider + Customer + Admin origins + env overrides)
-const EXPLICIT_ALLOWED_ORIGINS = [
-  "https://zusko.in",
-  "https://www.zusko.in",
-  "https://rider.zusko.in",
-  "https://zusko-rider.pages.dev",
-  "https://admin.zusko.in",
-  "https://business.zusko.in",
-  "https://adminzusko.vercel.app",
-];
-
 const corsOptions = {
   origin: (origin, callback) => {
     if (!origin) return callback(null, true);
-    const normalized = String(origin).trim().replace(/\/+$/, "").toLowerCase();
-    const allowedSet = new Set(
-      [...EXPLICIT_ALLOWED_ORIGINS, ...getAllowedOrigins()].map((o) =>
-        o.trim().replace(/\/+$/, "").toLowerCase()
-      )
-    );
-    if (allowedSet.has(normalized) || isOriginAllowed(origin)) {
-      return callback(null, true);
-    }
-    return callback(null, false);
+    return callback(null, isTrustedCorsOrigin(origin));
   },
   credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: [
-    "Content-Type",
-    "Authorization",
-    "X-CSRF-Token",
-    "Idempotency-Key",
-    "X-Request-Id",
-    "X-Requested-With",
-    "Accept",
-    "Origin",
-  ],
-  exposedHeaders: ["X-RateLimit-Limit", "X-RateLimit-Remaining"],
+  methods: [...CORS_ALLOWED_METHODS],
+  allowedHeaders: [...CORS_ALLOWED_HEADERS],
+  exposedHeaders: [...CORS_EXPOSED_HEADERS],
   optionsSuccessStatus: 204,
-  maxAge: 86400,
+  maxAge: CORS_MAX_AGE_SECONDS,
 };
+
+// Always emit Vary: Origin and reject untrusted CORS preflights before cors/helmet/auth/limiters
+app.use((req, res, next) => {
+  res.setHeader("Vary", mergeVaryOrigin(res.getHeader("Vary")));
+  const origin = req.headers?.origin;
+  if (req.method === "OPTIONS" && origin && !isTrustedCorsOrigin(origin)) {
+    return res.status(403).json({
+      success: false,
+      code: "CORS_ORIGIN_DENIED",
+      message: "Origin not allowed by CORS policy.",
+    });
+  }
+  return next();
+});
 
 // Apply CORS & preflight handler FIRST so errors/timeouts/limiters never drop CORS headers
 app.use(cors(corsOptions));

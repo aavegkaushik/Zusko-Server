@@ -5,6 +5,11 @@ import {
   setWorkerRuntimeState,
   runWithWorkerContext,
 } from "../utils/runtime.js";
+import {
+  isTrustedCorsOrigin,
+  buildCorsPreflightResponse,
+  attachCorsToResponse,
+} from "../utils/cors.js";
 
 markCloudflareWorkerRuntime();
 
@@ -32,71 +37,6 @@ function extractWsToken(request, url) {
   return "";
 }
 
-const DEFAULT_CORS_ORIGINS = [
-  "http://localhost:5173",
-  "http://localhost:5174",
-  "http://localhost:4173",
-  "http://127.0.0.1:5173",
-  "https://zusko.in",
-  "https://www.zusko.in",
-  "https://rider.zusko.in",
-  "https://zusko-rider.pages.dev",
-  "https://admin.zusko.in",
-  "https://business.zusko.in",
-  "https://adminzusko.vercel.app",
-];
-
-function isWorkerCorsOriginAllowed(origin, env) {
-  if (!origin) return false;
-  const normalized = String(origin).trim().replace(/\/+$/, "").toLowerCase();
-  const extra = String(env?.ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((s) => s.trim().replace(/\/+$/, "").toLowerCase())
-    .filter(Boolean);
-  const allowed = new Set([
-    ...DEFAULT_CORS_ORIGINS.map((o) => o.toLowerCase()),
-    ...extra,
-  ]);
-  if (allowed.has(normalized)) return true;
-  return /^https:\/\/[a-z0-9-]+\.zusko-rider\.pages\.dev$/i.test(normalized);
-}
-
-function buildCorsPreflightResponse(origin, env) {
-  const headers = new Headers();
-  if (origin && isWorkerCorsOriginAllowed(origin, env)) {
-    headers.set("Access-Control-Allow-Origin", origin);
-    headers.set("Vary", "Origin");
-    headers.set("Access-Control-Allow-Credentials", "true");
-    headers.set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-    headers.set(
-      "Access-Control-Allow-Headers",
-      "Content-Type,Authorization,X-CSRF-Token,Idempotency-Key,X-Request-Id,X-Requested-With,Accept,Origin"
-    );
-    headers.set("Access-Control-Expose-Headers", "X-RateLimit-Limit,X-RateLimit-Remaining");
-    headers.set("Access-Control-Max-Age", "86400");
-  }
-  return new Response(null, { status: 204, headers });
-}
-
-function attachCorsToResponse(response, origin, env) {
-  if (!origin || !isWorkerCorsOriginAllowed(origin, env)) {
-    return response;
-  }
-  if (response.headers.get("Access-Control-Allow-Origin")) {
-    return response;
-  }
-  const headers = new Headers(response.headers);
-  headers.set("Access-Control-Allow-Origin", origin);
-  headers.set("Vary", "Origin");
-  headers.set("Access-Control-Allow-Credentials", "true");
-  headers.set("Access-Control-Expose-Headers", "X-RateLimit-Limit,X-RateLimit-Remaining");
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
-}
-
 export class ZuskoBackendDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -120,7 +60,6 @@ export class ZuskoBackendDO extends DurableObject {
     this.isDBConnected = null;
     this.authenticateSocketPrincipal = null;
     this.resolveTaskForSocketJoin = null;
-    this.getAllowedOrigins = null;
     this.processQueueMessageWithIdempotency = null;
   }
 
@@ -267,7 +206,6 @@ export class ZuskoBackendDO extends DurableObject {
       this.isDBConnected = dbMod.isDBConnected;
       this.authenticateSocketPrincipal = socketMod.authenticateSocketPrincipal;
       this.resolveTaskForSocketJoin = socketMod.resolveTaskForSocketJoin;
-      this.getAllowedOrigins = socketMod.getAllowedOrigins;
       this.processQueueMessageWithIdempotency =
         queueHandlersMod.processQueueMessageWithIdempotency;
 
@@ -307,14 +245,19 @@ export class ZuskoBackendDO extends DurableObject {
 
     return this.runWithWorkerContext(this.getRuntimeContextObj(), async () => {
       const origin = request.headers.get("Origin");
-      if (origin && this.getAllowedOrigins) {
-        const allowed = this.getAllowedOrigins();
-        if (!allowed.includes(origin)) {
-          return new Response(
-            JSON.stringify({ success: false, message: "Origin not allowed." }),
+      if (origin && !isTrustedCorsOrigin(origin, this.env)) {
+        return attachCorsToResponse(
+          new Response(
+            JSON.stringify({
+              success: false,
+              code: "CORS_ORIGIN_DENIED",
+              message: "Origin not allowed.",
+            }),
             { status: 403, headers: { "Content-Type": "application/json" } }
-          );
-        }
+          ),
+          origin,
+          this.env
+        );
       }
 
       if (this.isDBConnected && !this.isDBConnected()) {
@@ -326,12 +269,16 @@ export class ZuskoBackendDO extends DurableObject {
       try {
         principal = await this.authenticateSocketPrincipal(token);
       } catch (authErr) {
-        return new Response(
-          JSON.stringify({
-            success: false,
-            message: authErr?.message || "Unauthorized WebSocket connection.",
-          }),
-          { status: 401, headers: { "Content-Type": "application/json" } }
+        return attachCorsToResponse(
+          new Response(
+            JSON.stringify({
+              success: false,
+              message: authErr?.message || "Unauthorized WebSocket connection.",
+            }),
+            { status: 401, headers: { "Content-Type": "application/json" } }
+          ),
+          origin,
+          this.env
         );
       }
 
@@ -552,11 +499,38 @@ export class ZuskoBackendDO extends DurableObject {
 
 export default {
   async fetch(request, env, _ctx) {
+    const origin = request.headers.get("Origin");
+
+    // Handle CORS preflight at the earliest edge entrypoint before Durable Object / Express / Auth
+    if (request.method === "OPTIONS") {
+      return buildCorsPreflightResponse(origin, env);
+    }
+
     markCloudflareWorkerRuntime();
     syncProcessEnvFromWorkerEnv(env);
-    const singletonId = env.ZUSKO_BACKEND_DO.idFromName("zusko-api-primary-v1");
-    const stub = env.ZUSKO_BACKEND_DO.get(singletonId);
-    return stub.fetch(request);
+
+    try {
+      const singletonId = env.ZUSKO_BACKEND_DO.idFromName("zusko-api-primary-v1");
+      const stub = env.ZUSKO_BACKEND_DO.get(singletonId);
+      const response = await stub.fetch(request);
+      return attachCorsToResponse(response, origin, env);
+    } catch (err) {
+      console.error("[cf-worker] Top-level fetch error:", err?.message || err);
+      return attachCorsToResponse(
+        new Response(
+          JSON.stringify({
+            success: false,
+            message: "Temporary server error. Please retry.",
+          }),
+          {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          }
+        ),
+        origin,
+        env
+      );
+    }
   },
 
   async queue(batch, env, ctx) {

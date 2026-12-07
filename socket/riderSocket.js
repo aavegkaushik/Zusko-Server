@@ -9,55 +9,21 @@ import User from "../models/user.model.js";
 import logger from "../utils/logger.js";
 import { getRiderJwtSecret } from "../middleware/riderAuth.middleware.js";
 import { getWsBroadcaster, getWsStats, isCloudflareWorker } from "../utils/runtime.js";
+import {
+  getAllowedOrigins as getSharedAllowedOrigins,
+  isTrustedCorsOrigin,
+} from "../utils/cors.js";
 
 let ioInstance = null;
 const connectedRiderSockets = new Map(); // riderObjectId -> Set<socketId>
 
-const BASE_ALLOWED_ORIGINS = [
-  "http://localhost:5173",
-  "http://localhost:5174",
-  "http://localhost:5175",
-  "http://localhost:5176",
-  "http://localhost:5177",
-  "http://localhost:4173",
-  "http://127.0.0.1:5173",
-  "http://127.0.0.1:5174",
-  "http://127.0.0.1:4173",
-  "https://zusko.in",
-  "https://www.zusko.in",
-  "https://rider.zusko.in",
-  "https://zusko-rider.pages.dev",
-  "https://admin.zusko.in",
-  "https://business.zusko.in",
-  "https://adminzusko.vercel.app",
-];
-
-function normalizeOrigin(origin) {
-  return typeof origin === "string" ? origin.trim().replace(/\/+$/, "").toLowerCase() : "";
-}
-
 export function getAllowedOrigins() {
-  const extra = process.env.ALLOWED_ORIGINS
-    ? process.env.ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean)
-    : [];
-  const runtimeUrls = [process.env.FRONTEND_URL, process.env.ADMIN_URL, process.env.RIDER_APP_URL]
-    .map((u) => (typeof u === "string" ? u.trim() : ""))
-    .filter(Boolean);
-  return Array.from(
-    new Set([...BASE_ALLOWED_ORIGINS, ...extra, ...runtimeUrls].map((o) => o.replace(/\/+$/, "")))
-  );
+  return getSharedAllowedOrigins();
 }
 
 export function isOriginAllowed(origin) {
-  const normalized = normalizeOrigin(origin);
-  if (!normalized) return true;
-  if (getAllowedOrigins().some((allowed) => normalizeOrigin(allowed) === normalized)) {
-    return true;
-  }
-  if (/^https:\/\/[a-z0-9-]+\.zusko-rider\.pages\.dev$/i.test(normalized)) {
-    return true;
-  }
-  return false;
+  if (!origin) return true;
+  return isTrustedCorsOrigin(origin);
 }
 
 export const SOCKET_ALLOWED_ORIGINS = getAllowedOrigins();
