@@ -44,6 +44,9 @@ export const CORS_ALLOWED_HEADERS = Object.freeze([
   "Content-Type",
   "Authorization",
   "X-CSRF-Token",
+  "X-Rider-Session-Id",
+  "X-Rider-Session-Mode",
+  "X-Device-Id",
   "Idempotency-Key",
   "X-Request-Id",
   "X-Requested-With",
@@ -54,7 +57,13 @@ export const CORS_ALLOWED_HEADERS = Object.freeze([
 export const CORS_EXPOSED_HEADERS = Object.freeze([
   "X-RateLimit-Limit",
   "X-RateLimit-Remaining",
+  "X-RateLimit-Reset",
+  "RateLimit-Limit",
+  "RateLimit-Remaining",
+  "RateLimit-Reset",
+  "Retry-After",
   "X-CSRF-Token",
+  "X-Rider-Session-Id",
 ]);
 
 export const CORS_MAX_AGE_SECONDS = 86400;

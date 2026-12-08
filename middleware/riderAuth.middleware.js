@@ -218,21 +218,119 @@ export function validatePasswordStrength(password) {
 export const RIDER_REFRESH_COOKIE_NAME = "zusko_rider_refresh";
 export const RIDER_CSRF_COOKIE_NAME = "zusko_rider_csrf";
 
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{8,96}$/;
+
+export function normalizeSessionCookieId(rawSessionId) {
+  const clean = String(rawSessionId || "").trim();
+  return SAFE_SESSION_ID_RE.test(clean) ? clean : "";
+}
+
+export function getRiderRefreshCookieName(sessionId = "") {
+  const safeId = normalizeSessionCookieId(sessionId);
+  return safeId ? `${RIDER_REFRESH_COOKIE_NAME}_${safeId}` : RIDER_REFRESH_COOKIE_NAME;
+}
+
+export function getRiderCsrfCookieName(sessionId = "") {
+  const safeId = normalizeSessionCookieId(sessionId);
+  return safeId ? `${RIDER_CSRF_COOKIE_NAME}_${safeId}` : RIDER_CSRF_COOKIE_NAME;
+}
+
+export function extractRequestedSessionId(req) {
+  const raw =
+    req?.headers?.["x-rider-session-id"] ||
+    req?.body?.sessionId ||
+    req?.query?.sessionId ||
+    "";
+  return normalizeSessionCookieId(raw);
+}
+
+export function isScopedCookieModeRequest(req) {
+  return (
+    String(req?.headers?.["x-rider-session-mode"] || "")
+      .trim()
+      .toLowerCase() === "scoped"
+  );
+}
+
+function parseHostname(rawHostOrOrigin) {
+  const raw = String(rawHostOrOrigin || "").split(",")[0].trim().toLowerCase();
+  if (!raw) return "";
+  try {
+    if (raw.includes("://")) {
+      return new URL(raw).hostname.toLowerCase();
+    }
+    return new URL(`http://${raw}`).hostname.toLowerCase();
+  } catch {
+    return raw.replace(/:\d+$/, "");
+  }
+}
+
+function isSameParentSite(hostA, hostB) {
+  if (!hostA || !hostB) return true;
+  if (hostA === hostB) return true;
+  const localHosts = new Set(["localhost", "127.0.0.1", "::1"]);
+  if (localHosts.has(hostA) && localHosts.has(hostB)) return true;
+  const isZuskoA = hostA === "zusko.in" || hostA.endsWith(".zusko.in");
+  const isZuskoB = hostB === "zusko.in" || hostB.endsWith(".zusko.in");
+  return isZuskoA && isZuskoB;
+}
+
+function resolveCookieDomain(apiHost, originHost) {
+  const explicit = String(process.env.RIDER_COOKIE_DOMAIN || "")
+    .trim()
+    .toLowerCase();
+  if (explicit) {
+    const clean = explicit.startsWith(".") ? explicit.slice(1) : explicit;
+    if (apiHost === clean || apiHost.endsWith(`.${clean}`)) {
+      return explicit;
+    }
+    return undefined;
+  }
+
+  // Only use shared ".zusko.in" cookie domain when the API itself is actually served on *.zusko.in.
+  // Never emit Domain=.zusko.in on *.workers.dev or localhost, or browsers discard the cookie.
+  if (
+    process.env.COOKIE_SHARED_DOMAIN !== "false" &&
+    (apiHost === "zusko.in" || apiHost.endsWith(".zusko.in")) &&
+    (!originHost || originHost === "zusko.in" || originHost.endsWith(".zusko.in"))
+  ) {
+    return ".zusko.in";
+  }
+
+  return undefined;
+}
+
 function getCookieBaseConfig(req) {
-  const isProd = process.env.NODE_ENV === "production";
-  const isHttps =
+  const apiHost = parseHostname(
+    req?.headers?.["x-forwarded-host"] || req?.headers?.host || req?.hostname || ""
+  );
+  const rawOrigin = String(req?.headers?.origin || "").trim();
+  const originHost = rawOrigin ? parseHostname(rawOrigin) : "";
+  const xfProto = String(req?.headers?.["x-forwarded-proto"] || "").toLowerCase();
+
+  const isHttps = Boolean(
     req?.secure ||
-    req?.headers?.["x-forwarded-proto"] === "https" ||
-    isProd;
+      xfProto.includes("https") ||
+      rawOrigin.toLowerCase().startsWith("https://") ||
+      isCloudflareWorker()
+  );
 
-  // For api.zusko.in & rider.zusko.in, ".zusko.in" shares cookies cleanly across subdomains
-  const domain =
-    process.env.RIDER_COOKIE_DOMAIN ||
-    (isProd && process.env.COOKIE_SHARED_DOMAIN !== "false"
-      ? ".zusko.in"
-      : undefined);
+  const crossSite = Boolean(originHost && apiHost && !isSameParentSite(originHost, apiHost));
+  const domain = resolveCookieDomain(apiHost, originHost);
 
-  const sameSite = process.env.RIDER_COOKIE_SAMESITE || (isHttps ? "lax" : "lax");
+  const envSameSite = String(process.env.RIDER_COOKIE_SAMESITE || "")
+    .trim()
+    .toLowerCase();
+
+  let sameSite = "lax";
+  if (envSameSite === "none" && isHttps) {
+    sameSite = "none";
+  } else if (envSameSite === "strict" || envSameSite === "lax") {
+    sameSite = envSameSite;
+  } else if (crossSite && isHttps) {
+    // Required so https://rider.zusko.in -> https://zusko-api.zusko.workers.dev sends cookies cleanly
+    sameSite = "none";
+  }
 
   return {
     secure: Boolean(isHttps || sameSite === "none"),
@@ -241,37 +339,127 @@ function getCookieBaseConfig(req) {
   };
 }
 
-export function setRiderAuthCookies(req, res, refreshToken, csrfToken, refreshExpiresAt) {
-  const base = getCookieBaseConfig(req);
-  const maxAgeMs = Math.max(0, new Date(refreshExpiresAt).getTime() - Date.now());
+export function extractRiderRefreshCookie(req, requestedSessionId = "") {
+  const cleanSessionId = normalizeSessionCookieId(
+    requestedSessionId || extractRequestedSessionId(req)
+  );
+  if (cleanSessionId) {
+    const scopedName = getRiderRefreshCookieName(cleanSessionId);
+    const scopedVal = req?.cookies?.[scopedName];
+    if (scopedVal) {
+      return {
+        rawRefresh: scopedVal,
+        cookieName: scopedName,
+        requestedSessionId: cleanSessionId,
+        source: "scoped",
+      };
+    }
+  }
 
-  res.cookie(RIDER_REFRESH_COOKIE_NAME, refreshToken, {
-    ...base,
-    httpOnly: true,
-    path: "/api/rider/auth",
-    maxAge: maxAgeMs,
-  });
-
-  res.cookie(RIDER_CSRF_COOKIE_NAME, csrfToken, {
-    ...base,
-    httpOnly: false, // Readable by rider.zusko.in SPA to attach x-csrf-token header
-    path: "/api/rider",
-    maxAge: maxAgeMs,
-  });
+  const legacyVal = req?.cookies?.[RIDER_REFRESH_COOKIE_NAME] || null;
+  return {
+    rawRefresh: legacyVal,
+    cookieName: RIDER_REFRESH_COOKIE_NAME,
+    requestedSessionId: cleanSessionId,
+    source: legacyVal ? "legacy" : "none",
+  };
 }
 
-export function clearRiderAuthCookies(req, res) {
+export function setRiderAuthCookies(
+  req,
+  res,
+  refreshToken,
+  csrfToken,
+  refreshExpiresAt,
+  options = {}
+) {
   const base = getCookieBaseConfig(req);
-  res.clearCookie(RIDER_REFRESH_COOKIE_NAME, {
-    ...base,
-    httpOnly: true,
-    path: "/api/rider/auth",
-  });
-  res.clearCookie(RIDER_CSRF_COOKIE_NAME, {
-    ...base,
-    httpOnly: false,
-    path: "/api/rider",
-  });
+  const maxAgeMs = Math.max(0, new Date(refreshExpiresAt).getTime() - Date.now());
+  const sessionId = normalizeSessionCookieId(options?.sessionId || "");
+  const scopedOnly = Boolean(
+    options?.scopedOnly ?? (sessionId && isScopedCookieModeRequest(req))
+  );
+
+  if (sessionId) {
+    res.cookie(getRiderRefreshCookieName(sessionId), refreshToken, {
+      ...base,
+      httpOnly: true,
+      path: "/api/rider/auth",
+      maxAge: maxAgeMs,
+    });
+
+    res.cookie(getRiderCsrfCookieName(sessionId), csrfToken, {
+      ...base,
+      httpOnly: false,
+      path: "/",
+      maxAge: maxAgeMs,
+    });
+    res.setHeader("X-Rider-Session-Id", sessionId);
+  }
+
+  // Always keep a default browser cookie updated on login/new session ONLY if no explicit
+  // sessionId override is needed for multi-tab isolation; in scoped mode we STILL set legacy
+  // cookie on initial session creation (`setLegacyOnCreate`) unless explicitly suppressed so
+  // closing & reopening the app within 5h restores seamlessly, while refresh/logout stay isolated.
+  const shouldSetLegacy = Boolean(
+    options?.includeLegacy ?? (!scopedOnly || !sessionId || options?.setLegacyFallback)
+  );
+  if (shouldSetLegacy) {
+    res.cookie(RIDER_REFRESH_COOKIE_NAME, refreshToken, {
+      ...base,
+      httpOnly: true,
+      path: "/api/rider/auth",
+      maxAge: maxAgeMs,
+    });
+
+    res.cookie(RIDER_CSRF_COOKIE_NAME, csrfToken, {
+      ...base,
+      httpOnly: false, // Readable by SPA to attach x-csrf-token header
+      path: "/",
+      maxAge: maxAgeMs,
+    });
+  }
+
+  if (csrfToken) {
+    res.setHeader("X-CSRF-Token", csrfToken);
+  }
+}
+
+export function clearRiderAuthCookies(req, res, options = {}) {
+  const base = getCookieBaseConfig(req);
+  const sessionId = normalizeSessionCookieId(
+    options?.sessionId || extractRequestedSessionId(req)
+  );
+  const clearLegacy =
+    options?.clearLegacy !== undefined
+      ? Boolean(options.clearLegacy)
+      : !sessionId || !isScopedCookieModeRequest(req);
+
+  if (sessionId) {
+    res.clearCookie(getRiderRefreshCookieName(sessionId), {
+      ...base,
+      httpOnly: true,
+      path: "/api/rider/auth",
+    });
+    res.clearCookie(getRiderCsrfCookieName(sessionId), {
+      ...base,
+      httpOnly: false,
+      path: "/",
+    });
+  }
+
+  if (clearLegacy) {
+    res.clearCookie(RIDER_REFRESH_COOKIE_NAME, {
+      ...base,
+      httpOnly: true,
+      path: "/api/rider/auth",
+    });
+    res.clearCookie(RIDER_CSRF_COOKIE_NAME, {
+      ...base,
+      httpOnly: false,
+      path: "/",
+    });
+  }
 }
 
 // =========================================================
@@ -286,8 +474,12 @@ export function getRiderJwtSecret() {
   return secret;
 }
 
-export function issueRiderAccessToken(rider, sessionId) {
-  const expiresIn = process.env.RIDER_ACCESS_TOKEN_EXPIRY || "12m";
+export function issueRiderAccessToken(rider, sessionId, ttlSeconds = null) {
+  const defaultExpiry = process.env.RIDER_ACCESS_TOKEN_EXPIRY || "5h";
+  const expiresIn =
+    Number.isFinite(Number(ttlSeconds)) && Number(ttlSeconds) > 0
+      ? Math.max(1, Math.floor(Number(ttlSeconds)))
+      : defaultExpiry;
   return jwt.sign(
     {
       id: String(rider._id),
@@ -364,6 +556,14 @@ export async function requireRiderAuth(req, res, next) {
       });
     }
 
+    if (!decoded.id || !decoded.riderId || !decoded.sessionId) {
+      return res.status(401).json({
+        success: false,
+        code: "INVALID_TOKEN_CLAIMS",
+        message: "Rider access token is missing required session claims.",
+      });
+    }
+
     const rider = await Rider.findById(decoded.id).select(
       "+tokenVersion +mustChangePassword"
     );
@@ -373,6 +573,14 @@ export async function requireRiderAuth(req, res, next) {
         success: false,
         code: "RIDER_NOT_FOUND",
         message: "Rider account no longer exists.",
+      });
+    }
+
+    if (String(rider.riderId || "").toUpperCase() !== String(decoded.riderId || "").toUpperCase()) {
+      return res.status(401).json({
+        success: false,
+        code: "RIDER_IDENTITY_MISMATCH",
+        message: "Access token identity does not match rider record.",
       });
     }
 
@@ -417,31 +625,41 @@ export async function requireRiderAuth(req, res, next) {
       });
     }
 
-    // Verify backing session if sessionId is embedded
-    if (decoded.sessionId) {
-      const activeSession = await RiderSession.findOne({
-        sessionId: decoded.sessionId,
-        riderId: rider._id,
-        isRevoked: false,
-        expiresAt: { $gt: new Date() },
-      })
-        .select("_id sessionId isRevoked")
-        .lean();
+    const now = new Date();
+    const activeSession = await RiderSession.findOne({
+      sessionId: decoded.sessionId,
+      riderId: rider._id,
+      isRevoked: false,
+      expiresAt: { $gt: now },
+    })
+      .select("_id sessionId isRevoked expiresAt lastActiveAt lastUsedAt")
+      .lean();
 
-      if (!activeSession) {
-        return res.status(401).json({
-          success: false,
-          code: "SESSION_INVALIDATED",
-          message: "Session invalidated or expired. Please log in again.",
-        });
-      }
+    if (!activeSession) {
+      return res.status(401).json({
+        success: false,
+        code: "SESSION_INVALIDATED",
+        message: "Session invalidated or expired. Please log in again.",
+      });
+    }
+
+    const lastTouchedMs = new Date(
+      activeSession.lastActiveAt || activeSession.lastUsedAt || 0
+    ).getTime();
+    if (!Number.isFinite(lastTouchedMs) || now.getTime() - lastTouchedMs > 120000) {
+      RiderSession.updateOne(
+        { _id: activeSession._id, riderId: rider._id, isRevoked: false },
+        { $set: { lastActiveAt: now, lastUsedAt: now } }
+      ).catch(() => {});
     }
 
     req.rider = rider;
-    req.riderSessionId = decoded.sessionId || null;
+    req.riderSessionId = activeSession.sessionId;
+    req.riderSessionExpiresAt = activeSession.expiresAt;
     req.user = {
       id: String(rider._id),
       riderId: rider.riderId,
+      sessionId: activeSession.sessionId,
       role: "RIDER",
     };
 
@@ -623,9 +841,20 @@ export function requireRole(...allowedRoles) {
  * (refresh, logout, logout-all). Safe even behind Nginx reverse proxies.
  */
 export function verifyRiderCsrf(req, res, next) {
-  // If client relies on cookie auth for state-changing requests, verify x-csrf-token matches cookie
-  const csrfCookie = req.cookies?.[RIDER_CSRF_COOKIE_NAME];
+  const requestedSessionId = extractRequestedSessionId(req);
+  const csrfCookie =
+    (requestedSessionId && req.cookies?.[getRiderCsrfCookieName(requestedSessionId)]) ||
+    req.cookies?.[RIDER_CSRF_COOKIE_NAME];
   const csrfHeader = req.headers?.["x-csrf-token"];
+
+  // Allow Bearer-authenticated logout even when browser third-party cookies were blocked,
+  // provided no refresh cookie is being consumed without CSRF validation.
+  const isLogoutPath = String(req.path || "").endsWith("/logout");
+  const authHeader = String(req.headers?.authorization || "");
+  const { rawRefresh } = extractRiderRefreshCookie(req, requestedSessionId);
+  if (isLogoutPath && authHeader.startsWith("Bearer ") && !rawRefresh) {
+    return next();
+  }
 
   if (!csrfCookie || !csrfHeader) {
     return res.status(403).json({

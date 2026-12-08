@@ -8,7 +8,12 @@ import Vendor from "../models/Vendor.js";
 import User from "../models/user.model.js";
 import logger from "../utils/logger.js";
 import { getRiderJwtSecret } from "../middleware/riderAuth.middleware.js";
-import { getWsBroadcaster, getWsStats, isCloudflareWorker } from "../utils/runtime.js";
+import {
+  getWsBroadcaster,
+  getWsDisconnector,
+  getWsStats,
+  isCloudflareWorker,
+} from "../utils/runtime.js";
 import {
   getAllowedOrigins as getSharedAllowedOrigins,
   isTrustedCorsOrigin,
@@ -16,6 +21,7 @@ import {
 
 let ioInstance = null;
 const connectedRiderSockets = new Map(); // riderObjectId -> Set<socketId>
+const connectedSessionSockets = new Map(); // sessionId -> Set<socketId>
 
 export function getAllowedOrigins() {
   return getSharedAllowedOrigins();
@@ -60,9 +66,16 @@ export async function authenticateSocketPrincipal(token) {
     });
 
     if (decoded.tokenType === "rider_access" && decoded.role === "RIDER") {
+      if (!decoded.id || !decoded.riderId || !decoded.sessionId) {
+        throw new Error("AUTH_INVALID: Rider socket token missing required session claims.");
+      }
+
       const rider = await Rider.findById(decoded.id).select("+tokenVersion").lean();
       if (!rider) {
         throw new Error("AUTH_INVALID: Rider account not found.");
+      }
+      if (String(rider.riderId || "").toUpperCase() !== String(decoded.riderId || "").toUpperCase()) {
+        throw new Error("AUTH_INVALID: Rider socket identity mismatch.");
       }
       if (
         !rider.isActive ||
@@ -76,25 +89,24 @@ export async function authenticateSocketPrincipal(token) {
         throw new Error("AUTH_REVOKED: Rider session token version mismatch.");
       }
 
-      if (decoded.sessionId) {
-        const session = await RiderSession.findOne({
-          sessionId: decoded.sessionId,
-          riderId: rider._id,
-          isRevoked: false,
-          expiresAt: { $gt: new Date() },
-        })
-          .select("_id")
-          .lean();
+      const session = await RiderSession.findOne({
+        sessionId: decoded.sessionId,
+        riderId: rider._id,
+        isRevoked: false,
+        expiresAt: { $gt: new Date() },
+      })
+        .select("_id sessionId")
+        .lean();
 
-        if (!session) {
-          throw new Error("AUTH_REVOKED: Rider session has been revoked or expired.");
-        }
+      if (!session) {
+        throw new Error("AUTH_REVOKED: Rider session has been revoked or expired.");
       }
 
       return {
         type: "RIDER",
         id: String(rider._id),
         riderId: rider.riderId,
+        sessionId: session.sessionId,
         name: rider.name,
         role: "RIDER",
       };
@@ -210,9 +222,22 @@ export function initRiderSocket(httpServer) {
 
     if (principal.type === "RIDER") {
       const riderRoom = `rider:${principal.id}`;
+      const sessionRoom = principal.sessionId ? `rider:session:${principal.sessionId}` : null;
+      const rooms = [riderRoom];
+
       socket.join(riderRoom);
       if (principal.riderId) {
-        socket.join(`rider:code:${principal.riderId}`);
+        const codeRoom = `rider:code:${principal.riderId}`;
+        socket.join(codeRoom);
+        rooms.push(codeRoom);
+      }
+      if (sessionRoom) {
+        socket.join(sessionRoom);
+        rooms.push(sessionRoom);
+        if (!connectedSessionSockets.has(principal.sessionId)) {
+          connectedSessionSockets.set(principal.sessionId, new Set());
+        }
+        connectedSessionSockets.get(principal.sessionId).add(socket.id);
       }
 
       if (!connectedRiderSockets.has(principal.id)) {
@@ -226,7 +251,8 @@ export function initRiderSocket(httpServer) {
         success: true,
         principalType: "RIDER",
         riderId: principal.riderId,
-        rooms: [riderRoom],
+        sessionId: principal.sessionId || null,
+        rooms,
         timestamp: new Date().toISOString(),
       });
 
@@ -310,17 +336,58 @@ export function initRiderSocket(httpServer) {
       if (typeof ack === "function") ack({ success: true });
     });
 
+    // Dynamic token rotation without dropping valid session socket
+    socket.on("auth:refresh", async (payload = {}, ack) => {
+      try {
+        const nextToken =
+          typeof payload === "string" ? payload : String(payload?.token || "").trim();
+        const refreshedPrincipal = await authenticateSocketPrincipal(nextToken);
+        const current = socket.data.principal;
+        if (
+          !current ||
+          refreshedPrincipal.type !== current.type ||
+          refreshedPrincipal.id !== current.id ||
+          (current.sessionId && refreshedPrincipal.sessionId !== current.sessionId)
+        ) {
+          throw new Error("AUTH_REVOKED: Token refresh identity/session mismatch.");
+        }
+        socket.data.principal = refreshedPrincipal;
+        if (typeof ack === "function") {
+          ack({ success: true, sessionId: refreshedPrincipal.sessionId || null });
+        }
+      } catch (err) {
+        const reason = err?.message || "AUTH_REVOKED";
+        if (typeof ack === "function") ack({ success: false, message: reason });
+        socket.emit("session:revoked", {
+          sessionId: socket.data.principal?.sessionId || null,
+          riderId: socket.data.principal?.riderId || null,
+          reason,
+        });
+        socket.disconnect(true);
+      }
+    });
+
     socket.on("disconnect", (reason) => {
-      if (principal.type === "RIDER") {
-        const sockSet = connectedRiderSockets.get(principal.id);
+      const currentPrincipal = socket.data.principal || principal;
+      if (currentPrincipal?.type === "RIDER") {
+        if (currentPrincipal.sessionId) {
+          const sessSet = connectedSessionSockets.get(currentPrincipal.sessionId);
+          if (sessSet) {
+            sessSet.delete(socket.id);
+            if (sessSet.size === 0) {
+              connectedSessionSockets.delete(currentPrincipal.sessionId);
+            }
+          }
+        }
+        const sockSet = connectedRiderSockets.get(currentPrincipal.id);
         if (sockSet) {
           sockSet.delete(socket.id);
           if (sockSet.size === 0) {
-            connectedRiderSockets.delete(principal.id);
+            connectedRiderSockets.delete(currentPrincipal.id);
             io.to("admin:operations").emit("rider:offline", {
-              riderObjectId: principal.id,
-              riderId: principal.riderId,
-              name: principal.name,
+              riderObjectId: currentPrincipal.id,
+              riderId: currentPrincipal.riderId,
+              name: currentPrincipal.name,
               reason,
               timestamp: new Date().toISOString(),
             });
@@ -363,6 +430,77 @@ export async function closeRiderSocket() {
   });
   ioInstance = null;
   connectedRiderSockets.clear();
+  connectedSessionSockets.clear();
+}
+
+/**
+ * Disconnects ONLY the Socket.IO / DO WebSocket connection(s) belonging to a specific sessionId.
+ * Never affects other sessions of the same Rider or other Riders' sockets.
+ */
+export async function disconnectRiderSessionSocket(sessionId, reason = "SESSION_REVOKED") {
+  const cleanSessionId = String(sessionId || "").trim();
+  if (!cleanSessionId) return 0;
+
+  let disconnectedCount = 0;
+
+  if (ioInstance) {
+    const room = `rider:session:${cleanSessionId}`;
+    ioInstance.to(room).emit("session:revoked", {
+      sessionId: cleanSessionId,
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+    const sockets = await ioInstance.in(room).fetchSockets();
+    for (const s of sockets) {
+      s.disconnect(true);
+      disconnectedCount += 1;
+    }
+    connectedSessionSockets.delete(cleanSessionId);
+  }
+
+  const wsDisconnector = getWsDisconnector();
+  if (wsDisconnector) {
+    const wsClosed = await Promise.resolve(
+      wsDisconnector({ sessionId: cleanSessionId, reason })
+    ).catch(() => 0);
+    disconnectedCount += Number(wsClosed || 0);
+  }
+
+  return disconnectedCount;
+}
+
+/**
+ * Disconnects all active sockets belonging exclusively to one Rider (e.g., logout-all, suspension, admin revoke).
+ */
+export async function disconnectAllRiderSockets(riderObjectId, reason = "ALL_SESSIONS_REVOKED") {
+  if (!riderObjectId) return 0;
+  const riderKey = String(riderObjectId);
+  let disconnectedCount = 0;
+
+  if (ioInstance) {
+    const room = `rider:${riderKey}`;
+    ioInstance.to(room).emit("session:revoked", {
+      riderObjectId: riderKey,
+      reason,
+      timestamp: new Date().toISOString(),
+    });
+    const sockets = await ioInstance.in(room).fetchSockets();
+    for (const s of sockets) {
+      s.disconnect(true);
+      disconnectedCount += 1;
+    }
+    connectedRiderSockets.delete(riderKey);
+  }
+
+  const wsDisconnector = getWsDisconnector();
+  if (wsDisconnector) {
+    const wsClosed = await Promise.resolve(
+      wsDisconnector({ riderObjectId: riderKey, reason })
+    ).catch(() => 0);
+    disconnectedCount += Number(wsClosed || 0);
+  }
+
+  return disconnectedCount;
 }
 
 export function emitRiderEvent(riderObjectId, event, data) {

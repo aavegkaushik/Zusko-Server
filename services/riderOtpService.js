@@ -10,6 +10,7 @@ import {
   generateRiderEmailChangeOtpEmail,
 } from "../utils/riderEmailTemplates.js";
 import logger from "../utils/logger.js";
+import { getTrustedClientIp } from "../utils/clientIp.js";
 
 export const OTP_PURPOSE = {
   ACTIVATION: "RIDER_ACTIVATION",
@@ -119,11 +120,7 @@ export function maskEmailAddress(email) {
 }
 
 export function extractRequestDeviceMeta(req) {
-  const xff = req?.headers?.["x-forwarded-for"];
-  const ip =
-    typeof xff === "string" && xff.length > 0
-      ? xff.split(",")[0].trim()
-      : req?.ip || "";
+  const ip = getTrustedClientIp(req);
   const userAgent = String(req?.headers?.["user-agent"] || "").slice(0, 300);
   const explicitDeviceId = String(
     req?.headers?.["x-device-id"] || req?.body?.deviceId || ""
@@ -225,12 +222,20 @@ export async function issueRiderOtpChallenge({
     );
   }
 
-  // 2. Enforce 60-second resend cooldown against last SENT challenge for same purpose
-  const latestSamePurpose = await RiderOtpChallenge.findOne({
+  // 2. Enforce 60-second resend cooldown per Rider + purpose:
+  // - On explicit resend (`isResend: true`): enforce against latest SENT challenge (blocks OTP spam).
+  // - On fresh login (`isResend: false`, LOGIN): only enforce if there is an UNVERIFIED active PENDING challenge
+  //   recently sent (never block logging in from Device 2 right after Device 1 completed VERIFIED login).
+  const cooldownFilter = {
     riderId: freshRider._id,
     purpose,
     deliveryStatus: "SENT",
-  })
+    ...(!isResend && purpose === OTP_PURPOSE.LOGIN
+      ? { status: "PENDING", expiresAt: { $gt: now } }
+      : {}),
+  };
+
+  const latestSamePurpose = await RiderOtpChallenge.findOne(cooldownFilter)
     .sort({ createdAt: -1 })
     .select("createdAt lastSentAt resendCount status")
     .lean();
@@ -267,20 +272,23 @@ export async function issueRiderOtpChallenge({
     ? Number(latestSamePurpose.resendCount || 0) + 1
     : 0;
 
-  // 3. Invalidate all previously active unconsumed OTP challenges for this rider & purpose
-  await RiderOtpChallenge.updateMany(
-    {
-      riderId: freshRider._id,
-      purpose,
-      status: "PENDING",
-    },
-    {
-      $set: {
-        status: "INVALIDATED",
-        consumedAt: now,
+  // 3. Invalidate previously active PENDING OTP challenges for this rider & purpose when resending
+  // or replacing activation/reset/email-change challenges (keeps concurrent multi-device login OTPs scoped by challengeId when not resending).
+  if (isResend || purpose !== OTP_PURPOSE.LOGIN) {
+    await RiderOtpChallenge.updateMany(
+      {
+        riderId: freshRider._id,
+        purpose,
+        status: "PENDING",
       },
-    }
-  );
+      {
+        $set: {
+          status: "INVALIDATED",
+          consumedAt: now,
+        },
+      }
+    );
+  }
 
   // 4. Generate 6-digit CSPRNG OTP & keyed HMAC-SHA256 hash
   const plainOtp = generateCryptographicOtp();

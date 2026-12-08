@@ -39,7 +39,7 @@ import {
   verifyAndConsumeRiderOtp,
 } from "../services/riderOtpService.js";
 import RiderOtpChallenge from "../models/RiderOtpChallenge.js";
-import { emitLogisticsEvent } from "../socket/riderSocket.js";
+import { emitLogisticsEvent, disconnectAllRiderSockets } from "../socket/riderSocket.js";
 import { sanitizeRider } from "./riderAuth.controller.js";
 import {
   getAdminOrderPickupInspection,
@@ -416,6 +416,7 @@ export async function verifyRiderEmailChangeByAdmin(req, res) {
         { riderId: rider._id, purpose: OTP_PURPOSE.LOGIN, status: "PENDING" },
         { $set: { status: "INVALIDATED", consumedAt: new Date() } }
       ),
+      disconnectAllRiderSockets(rider._id, "ADMIN_EMAIL_CHANGED").catch(() => 0),
     ]);
 
     await logRiderActivity({
@@ -771,7 +772,7 @@ export async function updateRiderStatusByAdmin(req, res) {
     await rider.save();
     await ensureLinkedDeliveryPartner(rider);
 
-    // Immediate termination of all active refresh sessions & pending OTPs when suspended/deactivated
+    // Immediate termination of all active refresh sessions, pending OTPs & live sockets when suspended/deactivated
     if (nextStatus !== "ACTIVE") {
       await Promise.all([
         RiderSession.updateMany(
@@ -788,6 +789,7 @@ export async function updateRiderStatusByAdmin(req, res) {
           { riderId: rider._id, status: "PENDING" },
           { $set: { status: "INVALIDATED", consumedAt: new Date() } }
         ),
+        disconnectAllRiderSockets(rider._id, `ADMIN_${nextStatus}`).catch(() => 0),
       ]);
     }
 
@@ -871,6 +873,7 @@ export async function resetRiderPasswordByAdmin(req, res) {
         { riderId: rider._id, status: "PENDING" },
         { $set: { status: "INVALIDATED", consumedAt: new Date() } }
       ),
+      disconnectAllRiderSockets(rider._id, "ADMIN_FORCE_PASSWORD_RESET").catch(() => 0),
     ]);
 
     const baseUrl = process.env.RIDER_APP_URL || "https://rider.zusko.in";
@@ -946,6 +949,10 @@ export async function revokeRiderSessionsByAdmin(req, res) {
     );
 
     await Rider.updateOne({ _id: rider._id }, { $inc: { tokenVersion: 1 } });
+    await disconnectAllRiderSockets(
+      rider._id,
+      req.body?.reason || "ADMIN_SESSION_REVOCATION"
+    ).catch(() => 0);
 
     await logRiderActivity({
       riderId: rider._id,

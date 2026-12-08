@@ -162,12 +162,55 @@ export class ZuskoBackendDO extends DurableObject {
     }
   }
 
+  disconnectLogisticsWs({ sessionId = null, riderObjectId = null, reason = "SESSION_REVOKED" } = {}) {
+    let closed = 0;
+    const closeWs = (ws, payload) => {
+      try {
+        ws.send(JSON.stringify({ event: "session:revoked", data: payload }));
+      } catch {
+        // Ignore send failure
+      }
+      try {
+        ws.close(4001, String(reason).slice(0, 80));
+      } catch {
+        // Already closing/closed
+      }
+      closed += 1;
+    };
+
+    if (sessionId) {
+      const sockets = this.ctx.getWebSockets(`rider:session:${String(sessionId)}`);
+      for (const ws of sockets) {
+        closeWs(ws, {
+          sessionId: String(sessionId),
+          reason,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return closed;
+    }
+
+    if (riderObjectId) {
+      const sockets = this.ctx.getWebSockets(`rider:${String(riderObjectId)}`);
+      for (const ws of sockets) {
+        closeWs(ws, {
+          riderObjectId: String(riderObjectId),
+          reason,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
+    return closed;
+  }
+
   getRuntimeContextObj() {
     return {
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       env: this.env,
       sql: this.ctx.storage.sql,
       wsBroadcaster: (evt) => this.broadcastLogisticsWs(evt),
+      wsDisconnector: (opts) => this.disconnectLogisticsWs(opts),
       wsStatsGetter: () => this.getWsStats(),
     };
   }
@@ -289,6 +332,7 @@ export class ZuskoBackendDO extends DurableObject {
       if (principal.type === "RIDER") {
         tags.push(`rider:${principal.id}`);
         if (principal.riderId) tags.push(`rider:code:${principal.riderId}`);
+        if (principal.sessionId) tags.push(`rider:session:${principal.sessionId}`);
       } else {
         tags.push("admin:operations");
       }
@@ -296,6 +340,7 @@ export class ZuskoBackendDO extends DurableObject {
       this.ctx.acceptWebSocket(server, tags);
       server.serializeAttachment({
         principal,
+        sessionId: principal.sessionId || null,
         rooms: tags,
         tasks: [],
         connectedAt: Date.now(),
@@ -308,6 +353,7 @@ export class ZuskoBackendDO extends DurableObject {
             success: true,
             principalType: principal.type,
             riderId: principal.riderId || null,
+            sessionId: principal.sessionId || null,
             rooms: tags,
             transport: "do-hibernated-websocket",
             timestamp: new Date().toISOString(),
@@ -343,6 +389,48 @@ export class ZuskoBackendDO extends DurableObject {
 
     if (eventName === "ping") {
       ws.send(JSON.stringify({ event: "pong", data: { timestamp: new Date().toISOString() } }));
+      return;
+    }
+
+    if (eventName === "auth:refresh") {
+      await this.ensureBootstrapped();
+      this.syncEnv?.(this.env);
+      const attachment = ws.deserializeAttachment() || {};
+      const current = attachment.principal;
+      const nextToken = String(data?.token || "").trim();
+      try {
+        const refreshed = await this.authenticateSocketPrincipal(nextToken);
+        if (
+          !current ||
+          refreshed.type !== current.type ||
+          refreshed.id !== current.id ||
+          (current.sessionId && refreshed.sessionId !== current.sessionId)
+        ) {
+          throw new Error("AUTH_REVOKED: Session mismatch.");
+        }
+        ws.serializeAttachment({ ...attachment, principal: refreshed });
+        ws.send(
+          JSON.stringify({
+            event: "auth:refreshed",
+            data: { success: true, sessionId: refreshed.sessionId || null },
+          })
+        );
+      } catch (err) {
+        try {
+          ws.send(
+            JSON.stringify({
+              event: "session:revoked",
+              data: {
+                sessionId: current?.sessionId || null,
+                reason: err?.message || "AUTH_REVOKED",
+              },
+            })
+          );
+          ws.close(4001, "Session revoked");
+        } catch {
+          // Ignore close error
+        }
+      }
       return;
     }
 
@@ -510,7 +598,8 @@ export default {
     syncProcessEnvFromWorkerEnv(env);
 
     try {
-      const singletonId = env.ZUSKO_BACKEND_DO.idFromName("zusko-api-primary-v1");
+      const doName = String(env.DO_SINGLETON_NAME || "zusko-api-primary-v3").trim();
+      const singletonId = env.ZUSKO_BACKEND_DO.idFromName(doName);
       const stub = env.ZUSKO_BACKEND_DO.get(singletonId);
       const response = await stub.fetch(request);
       return attachCorsToResponse(response, origin, env);
@@ -536,7 +625,8 @@ export default {
   async queue(batch, env, ctx) {
     markCloudflareWorkerRuntime();
     syncProcessEnvFromWorkerEnv(env);
-    const singletonId = env.ZUSKO_BACKEND_DO.idFromName("zusko-api-primary-v1");
+    const doName = String(env.DO_SINGLETON_NAME || "zusko-api-primary-v3").trim();
+    const singletonId = env.ZUSKO_BACKEND_DO.idFromName(doName);
     const stub = env.ZUSKO_BACKEND_DO.get(singletonId);
 
     const serializedMessages = batch.messages.map((msg) => ({

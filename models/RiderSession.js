@@ -61,7 +61,22 @@ const RiderSessionSchema = new Schema(
       default: "",
     },
 
+    deviceInfo: {
+      label: { type: String, default: "" },
+      browser: { type: String, default: "" },
+      os: { type: String, default: "" },
+      deviceType: { type: String, default: "" },
+      deviceFingerprint: { type: String, default: "" },
+      userAgent: { type: String, default: "" },
+      ipAddress: { type: String, default: "" },
+    },
+
     lastUsedAt: {
+      type: Date,
+      default: Date.now,
+    },
+
+    lastActiveAt: {
       type: Date,
       default: Date.now,
     },
@@ -78,6 +93,8 @@ const RiderSessionSchema = new Schema(
 );
 
 RiderSessionSchema.index({ riderId: 1, isRevoked: 1, expiresAt: -1 });
+RiderSessionSchema.index({ riderId: 1, sessionId: 1, isRevoked: 1, expiresAt: -1 });
+RiderSessionSchema.index({ riderId: 1, tokenFamily: 1 });
 // Automatic cleanup of expired sessions after 7 days past expiry
 RiderSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 604800 });
 

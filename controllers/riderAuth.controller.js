@@ -2,6 +2,7 @@ import Rider from "../models/Rider.js";
 import RiderSession from "../models/RiderSession.js";
 import RiderOtpChallenge from "../models/RiderOtpChallenge.js";
 import mongoose from "mongoose";
+import jwt from "jsonwebtoken";
 import { UAParser } from "ua-parser-js";
 import {
   hashPasswordArgon2id,
@@ -10,10 +11,15 @@ import {
   hashOpaqueToken,
   validatePasswordStrength,
   RIDER_REFRESH_COOKIE_NAME,
+  getRiderJwtSecret,
+  extractRequestedSessionId,
+  extractRiderRefreshCookie,
+  isScopedCookieModeRequest,
   setRiderAuthCookies,
   clearRiderAuthCookies,
   issueRiderAccessToken,
 } from "../middleware/riderAuth.middleware.js";
+import { getTrustedClientIp } from "../utils/clientIp.js";
 import { isCloudflareWorker } from "../utils/runtime.js";
 import { logRiderActivity } from "../services/riderAuditService.js";
 import { ensureLinkedDeliveryPartner } from "../services/riderPartnerBridge.js";
@@ -24,13 +30,22 @@ import {
   verifyAndConsumeRiderOtp,
   hashContinuationToken,
   maskEmailAddress,
+  extractRequestDeviceMeta,
 } from "../services/riderOtpService.js";
+import {
+  disconnectRiderSessionSocket,
+  disconnectAllRiderSockets,
+} from "../socket/riderSocket.js";
 import { generateRiderInvitationEmail } from "../utils/riderEmailTemplates.js";
 import logger from "../utils/logger.js";
 
-const REFRESH_TTL_DAYS = Math.max(
+const SESSION_TTL_HOURS = Math.max(
   1,
-  Number(process.env.RIDER_REFRESH_TOKEN_DAYS || 7)
+  Number(process.env.RIDER_SESSION_TTL_HOURS || 5)
+);
+const SESSION_TTL_SECONDS = Math.max(
+  5,
+  Number(process.env.RIDER_SESSION_TTL_SECONDS || SESSION_TTL_HOURS * 60 * 60)
 );
 const MAX_FAILED_LOGIN_ATTEMPTS = Math.max(
   3,
@@ -70,13 +85,37 @@ export function sanitizeRider(rider) {
 }
 
 function getClientMeta(req) {
-  const xff = req.headers?.["x-forwarded-for"];
-  const ip =
-    typeof xff === "string" && xff.length > 0
-      ? xff.split(",")[0].trim()
-      : req.ip || "";
-  const userAgent = String(req.headers?.["user-agent"] || "").slice(0, 300);
-  return { ip, userAgent };
+  const { ip: extractedIp, userAgent, deviceFingerprint } = extractRequestDeviceMeta(req);
+  const ip = extractedIp || getTrustedClientIp(req);
+  let browser = "";
+  let os = "";
+  let deviceType = "desktop";
+  if (userAgent) {
+    try {
+      const parser = new UAParser(userAgent);
+      browser = parser.getBrowser()?.name || "";
+      os = parser.getOS()?.name || "";
+      deviceType = parser.getDevice()?.type || "desktop";
+    } catch {
+      // Ignore UA parse failures
+    }
+  }
+  const label =
+    browser && os ? `${browser} on ${os}` : browser || os || (userAgent ? userAgent.slice(0, 48) : "Web Browser");
+
+  return {
+    ip,
+    userAgent,
+    deviceInfo: {
+      label,
+      browser,
+      os,
+      deviceType,
+      deviceFingerprint,
+      userAgent,
+      ipAddress: ip,
+    },
+  };
 }
 
 function handleAuthError(res, err, fallbackMessage) {
@@ -120,8 +159,9 @@ async function createSessionAndCookies(req, res, rider) {
   const tokenFamily = `fam_${generateOpaqueToken(12)}`;
   const rawRefreshToken = generateOpaqueToken(48);
   const csrfToken = generateOpaqueToken(24);
-  const expiresAt = new Date(Date.now() + REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000);
-  const { ip, userAgent } = getClientMeta(req);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000);
+  const { ip, userAgent, deviceInfo } = getClientMeta(req);
 
   await RiderSession.create({
     sessionId,
@@ -130,14 +170,25 @@ async function createSessionAndCookies(req, res, rider) {
     tokenFamily,
     userAgent,
     ipAddress: ip,
-    lastUsedAt: new Date(),
+    deviceInfo,
+    lastUsedAt: now,
+    lastActiveAt: now,
     expiresAt,
   });
 
-  setRiderAuthCookies(req, res, rawRefreshToken, csrfToken, expiresAt);
-  const accessToken = issueRiderAccessToken(rider, sessionId);
+  setRiderAuthCookies(req, res, rawRefreshToken, csrfToken, expiresAt, {
+    sessionId,
+    setLegacyFallback: true,
+  });
+  const accessToken = issueRiderAccessToken(rider, sessionId, SESSION_TTL_SECONDS);
 
-  return { accessToken, csrfToken, sessionId, expiresAt };
+  return {
+    accessToken,
+    csrfToken,
+    sessionId,
+    expiresAt,
+    expiresInSeconds: SESSION_TTL_SECONDS,
+  };
 }
 
 // =========================================================================
@@ -775,11 +826,8 @@ export async function verifyLoginOtp(req, res) {
     await rider.save();
 
     await ensureLinkedDeliveryPartner(rider);
-    const { accessToken, csrfToken, expiresAt } = await createSessionAndCookies(
-      req,
-      res,
-      rider
-    );
+    const { accessToken, csrfToken, sessionId, expiresAt, expiresInSeconds } =
+      await createSessionAndCookies(req, res, rider);
 
     await logRiderActivity({
       riderId: rider._id,
@@ -788,16 +836,19 @@ export async function verifyLoginOtp(req, res) {
       action: "LOGIN_SUCCESS",
       entityType: "RIDER",
       entityId: rider.riderId,
-      message: `Rider ${rider.riderId} completed 2FA OTP login.`,
+      message: `Rider ${rider.riderId} completed 2FA OTP login (session ${sessionId}).`,
+      metadata: { sessionId },
       req,
     });
 
     return res.status(200).json({
       success: true,
+      sessionId,
       accessToken,
       csrfToken,
       mustChangePassword: Boolean(rider.mustChangePassword),
-      expiresInSeconds: 720,
+      expiresInSeconds,
+      sessionExpiresAt: expiresAt,
       refreshExpiresAt: expiresAt,
       rider: sanitizeRider(rider),
     });
@@ -894,9 +945,17 @@ export async function resendLoginOtp(req, res) {
 
 export async function refreshRiderSession(req, res) {
   try {
-    const rawRefresh = req.cookies?.[RIDER_REFRESH_COOKIE_NAME];
+    const requestedSessionId = extractRequestedSessionId(req);
+    const scopedOnly = isScopedCookieModeRequest(req);
+    const { rawRefresh, source } = extractRiderRefreshCookie(
+      req,
+      requestedSessionId
+    );
+
     if (!rawRefresh) {
-      clearRiderAuthCookies(req, res);
+      if (!requestedSessionId && !scopedOnly) {
+        clearRiderAuthCookies(req, res, { clearLegacy: true });
+      }
       return res.status(401).json({
         success: false,
         code: "REFRESH_TOKEN_MISSING",
@@ -905,22 +964,38 @@ export async function refreshRiderSession(req, res) {
     }
 
     const incomingHash = hashOpaqueToken(rawRefresh);
-    let session = await RiderSession.findOne({
+    const baseFilter = {
       refreshTokenHash: incomingHash,
       isRevoked: false,
-    });
+    };
+    let session = await RiderSession.findOne(baseFilter);
+
+    if (session && requestedSessionId && session.sessionId !== requestedSessionId) {
+      // Do NOT touch or revoke another rider's/tab's session when a legacy fallback cookie belonged to someone else!
+      return res.status(401).json({
+        success: false,
+        code: "REFRESH_SESSION_MISMATCH",
+        message: "Refresh cookie does not match this Rider session. Please sign in again.",
+      });
+    }
 
     if (!session) {
-      const reusedSession = await RiderSession.findOne({
+      const reusedFilter = {
+        ...(requestedSessionId ? { sessionId: requestedSessionId } : {}),
         $or: [
           { previousRefreshTokenHash: incomingHash },
           { refreshTokenHash: incomingHash, isRevoked: true },
         ],
-      });
+      };
+      const reusedSession = await RiderSession.findOne(reusedFilter);
 
       if (reusedSession) {
         await RiderSession.updateMany(
-          { tokenFamily: reusedSession.tokenFamily, isRevoked: false },
+          {
+            riderId: reusedSession.riderId,
+            tokenFamily: reusedSession.tokenFamily,
+            isRevoked: false,
+          },
           {
             $set: {
               isRevoked: true,
@@ -930,6 +1005,11 @@ export async function refreshRiderSession(req, res) {
           }
         );
 
+        await disconnectRiderSessionSocket(
+          reusedSession.sessionId,
+          "REFRESH_TOKEN_REUSE_DETECTED"
+        ).catch(() => {});
+
         await logRiderActivity({
           riderId: reusedSession.riderId,
           actorType: "SYSTEM",
@@ -937,13 +1017,25 @@ export async function refreshRiderSession(req, res) {
           entityType: "SESSION",
           entityId: reusedSession.sessionId,
           message:
-            "Refresh token reuse detected! Entire token family revoked for security.",
-          metadata: { tokenFamily: reusedSession.tokenFamily },
+            "Refresh token reuse detected! Session token family revoked for security.",
+          metadata: {
+            tokenFamily: reusedSession.tokenFamily,
+            sessionId: reusedSession.sessionId,
+          },
           req,
+        });
+
+        clearRiderAuthCookies(req, res, {
+          sessionId: reusedSession.sessionId,
+          clearLegacy: source === "legacy" && !scopedOnly,
+        });
+      } else if (!requestedSessionId || source === "scoped") {
+        clearRiderAuthCookies(req, res, {
+          sessionId: requestedSessionId,
+          clearLegacy: source === "legacy" && !scopedOnly,
         });
       }
 
-      clearRiderAuthCookies(req, res);
       return res.status(401).json({
         success: false,
         code: reusedSession
@@ -955,12 +1047,23 @@ export async function refreshRiderSession(req, res) {
       });
     }
 
-    if (new Date(session.expiresAt).getTime() <= Date.now()) {
-      session.isRevoked = true;
-      session.revokedAt = new Date();
-      session.revokedReason = "EXPIRED";
-      await session.save();
-      clearRiderAuthCookies(req, res);
+    const now = new Date();
+    if (new Date(session.expiresAt).getTime() <= now.getTime()) {
+      await RiderSession.updateOne(
+        { _id: session._id, riderId: session.riderId, sessionId: session.sessionId },
+        {
+          $set: {
+            isRevoked: true,
+            revokedAt: now,
+            revokedReason: "EXPIRED",
+          },
+        }
+      );
+      await disconnectRiderSessionSocket(session.sessionId, "EXPIRED").catch(() => {});
+      clearRiderAuthCookies(req, res, {
+        sessionId: session.sessionId,
+        clearLegacy: source === "legacy" && !scopedOnly,
+      });
       return res.status(401).json({
         success: false,
         code: "REFRESH_SESSION_EXPIRED",
@@ -979,11 +1082,21 @@ export async function refreshRiderSession(req, res) {
       !rider.emailVerified ||
       rider.adminApproved === false
     ) {
-      session.isRevoked = true;
-      session.revokedAt = new Date();
-      session.revokedReason = "ACCOUNT_INACTIVE";
-      await session.save();
-      clearRiderAuthCookies(req, res);
+      await RiderSession.updateOne(
+        { _id: session._id, riderId: session.riderId, sessionId: session.sessionId },
+        {
+          $set: {
+            isRevoked: true,
+            revokedAt: now,
+            revokedReason: "ACCOUNT_INACTIVE",
+          },
+        }
+      );
+      await disconnectRiderSessionSocket(session.sessionId, "ACCOUNT_INACTIVE").catch(() => {});
+      clearRiderAuthCookies(req, res, {
+        sessionId: session.sessionId,
+        clearLegacy: source === "legacy" && !scopedOnly,
+      });
       return res.status(403).json({
         success: false,
         code: "RIDER_ACCOUNT_INACTIVE",
@@ -993,29 +1106,59 @@ export async function refreshRiderSession(req, res) {
 
     const newRawRefresh = generateOpaqueToken(48);
     const newCsrf = generateOpaqueToken(24);
-    const newExpiresAt = new Date(
-      Date.now() + REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000
+    // Preserve fixed 5-hour session deadline so session auto-expires strictly after 5 hours
+    const fixedExpiresAt = new Date(session.expiresAt);
+    const remainingSeconds = Math.max(
+      1,
+      Math.floor((fixedExpiresAt.getTime() - now.getTime()) / 1000)
     );
-    const { ip, userAgent } = getClientMeta(req);
+    const { ip, userAgent, deviceInfo } = getClientMeta(req);
 
-    session.previousRefreshTokenHash = session.refreshTokenHash;
-    session.refreshTokenHash = hashOpaqueToken(newRawRefresh);
-    session.lastUsedAt = new Date();
-    session.expiresAt = newExpiresAt;
-    if (ip) session.ipAddress = ip;
-    if (userAgent) session.userAgent = userAgent;
-    await session.save();
+    const rotated = await RiderSession.findOneAndUpdate(
+      {
+        _id: session._id,
+        riderId: rider._id,
+        sessionId: session.sessionId,
+        refreshTokenHash: incomingHash,
+        isRevoked: false,
+        expiresAt: { $gt: now },
+      },
+      {
+        $set: {
+          previousRefreshTokenHash: incomingHash,
+          refreshTokenHash: hashOpaqueToken(newRawRefresh),
+          lastUsedAt: now,
+          lastActiveAt: now,
+          ...(ip ? { ipAddress: ip } : {}),
+          ...(userAgent ? { userAgent, deviceInfo } : {}),
+        },
+      },
+      { returnDocument: "after" }
+    );
 
-    setRiderAuthCookies(req, res, newRawRefresh, newCsrf, newExpiresAt);
-    const accessToken = issueRiderAccessToken(rider, session.sessionId);
+    if (!rotated) {
+      return res.status(401).json({
+        success: false,
+        code: "REFRESH_CONFLICT",
+        message: "Session refresh conflicted concurrently. Please retry or sign in again.",
+      });
+    }
+
+    setRiderAuthCookies(req, res, newRawRefresh, newCsrf, fixedExpiresAt, {
+      sessionId: rotated.sessionId,
+      includeLegacy: source === "legacy" || !scopedOnly,
+    });
+    const accessToken = issueRiderAccessToken(rider, rotated.sessionId, remainingSeconds);
 
     return res.status(200).json({
       success: true,
+      sessionId: rotated.sessionId,
       accessToken,
       csrfToken: newCsrf,
       mustChangePassword: Boolean(rider.mustChangePassword),
-      expiresInSeconds: 720,
-      refreshExpiresAt: newExpiresAt,
+      expiresInSeconds: remainingSeconds,
+      sessionExpiresAt: fixedExpiresAt,
+      refreshExpiresAt: fixedExpiresAt,
       rider: sanitizeRider(rider),
     });
   } catch (err) {
@@ -1029,25 +1172,105 @@ export async function refreshRiderSession(req, res) {
 
 export async function logoutRider(req, res) {
   try {
-    const rawRefresh = req.cookies?.[RIDER_REFRESH_COOKIE_NAME];
-    let riderIdForLog = req.rider?._id || null;
+    let bearerRiderId = req.rider?._id || null;
+    let bearerSessionId = req.riderSessionId || "";
 
-    if (rawRefresh) {
-      const revoked = await RiderSession.findOneAndUpdate(
-        { refreshTokenHash: hashOpaqueToken(rawRefresh), isRevoked: false },
+    const authHeader = String(req.headers?.authorization || "");
+    if (!bearerSessionId && authHeader.startsWith("Bearer ")) {
+      const rawBearer = authHeader.slice(7).trim();
+      if (rawBearer) {
+        try {
+          const decoded = jwt.verify(rawBearer, getRiderJwtSecret(), {
+            issuer: "zusko-api",
+            audience: "zusko-rider",
+            ignoreExpiration: true,
+          });
+          if (decoded?.tokenType === "rider_access" && decoded?.role === "RIDER") {
+            bearerRiderId = decoded.id || bearerRiderId;
+            bearerSessionId = decoded.sessionId || "";
+          }
+        } catch {
+          // Ignore malformed bearer token and rely on scoped session/cookie checks below
+        }
+      }
+    }
+
+    const requestedSessionId = extractRequestedSessionId(req) || bearerSessionId;
+    const scopedOnly = isScopedCookieModeRequest(req);
+    const { rawRefresh, source } = extractRiderRefreshCookie(
+      req,
+      requestedSessionId
+    );
+    const now = new Date();
+
+    let revoked = null;
+    if (requestedSessionId && rawRefresh) {
+      revoked = await RiderSession.findOneAndUpdate(
+        {
+          sessionId: requestedSessionId,
+          ...(bearerRiderId ? { riderId: bearerRiderId } : {}),
+          refreshTokenHash: hashOpaqueToken(rawRefresh),
+          isRevoked: false,
+        },
         {
           $set: {
             isRevoked: true,
-            revokedAt: new Date(),
+            revokedAt: now,
             revokedReason: "USER_LOGOUT",
           },
-        }
+        },
+        { returnDocument: "after" }
       );
-      if (revoked) riderIdForLog = revoked.riderId;
     }
 
-    clearRiderAuthCookies(req, res);
+    if (!revoked && requestedSessionId && bearerRiderId) {
+      revoked = await RiderSession.findOneAndUpdate(
+        {
+          riderId: bearerRiderId,
+          sessionId: requestedSessionId,
+          isRevoked: false,
+        },
+        {
+          $set: {
+            isRevoked: true,
+            revokedAt: now,
+            revokedReason: "USER_LOGOUT",
+          },
+        },
+        { returnDocument: "after" }
+      );
+    } else if (!revoked && !requestedSessionId && rawRefresh) {
+      revoked = await RiderSession.findOneAndUpdate(
+        {
+          refreshTokenHash: hashOpaqueToken(rawRefresh),
+          isRevoked: false,
+        },
+        {
+          $set: {
+            isRevoked: true,
+            revokedAt: now,
+            revokedReason: "USER_LOGOUT",
+          },
+        },
+        { returnDocument: "after" }
+      );
+    }
 
+    const targetSessionId = revoked?.sessionId || requestedSessionId || "";
+    const shouldClearLegacy =
+      !scopedOnly &&
+      (source === "legacy" ? Boolean(revoked || !requestedSessionId) : !requestedSessionId);
+
+    clearRiderAuthCookies(req, res, {
+      sessionId: targetSessionId,
+      clearLegacy: shouldClearLegacy,
+    });
+
+    if (targetSessionId) {
+      await disconnectRiderSessionSocket(targetSessionId, "USER_LOGOUT").catch(() => {});
+    }
+
+    const riderIdForLog = revoked?.riderId || bearerRiderId || null;
     if (riderIdForLog) {
       await logRiderActivity({
         riderId: riderIdForLog,
@@ -1055,17 +1278,20 @@ export async function logoutRider(req, res) {
         actorId: riderIdForLog,
         action: "LOGOUT",
         entityType: "SESSION",
-        message: "Rider logged out of current session.",
+        entityId: targetSessionId || undefined,
+        message: targetSessionId
+          ? `Rider logged out of session ${targetSessionId}.`
+          : "Rider logged out of current session.",
         req,
       });
     }
 
     return res.status(200).json({
       success: true,
+      sessionId: targetSessionId || null,
       message: "Logged out successfully.",
     });
   } catch {
-    clearRiderAuthCookies(req, res);
     return res.status(500).json({
       success: false,
       message: "Error during logout.",
@@ -1076,19 +1302,24 @@ export async function logoutRider(req, res) {
 export async function logoutAllRiderSessions(req, res) {
   try {
     const rider = req.rider;
+    const now = new Date();
     await RiderSession.updateMany(
       { riderId: rider._id, isRevoked: false },
       {
         $set: {
           isRevoked: true,
-          revokedAt: new Date(),
+          revokedAt: now,
           revokedReason: "LOGOUT_ALL_DEVICES",
         },
       }
     );
 
     await Rider.updateOne({ _id: rider._id }, { $inc: { tokenVersion: 1 } });
-    clearRiderAuthCookies(req, res);
+    await disconnectAllRiderSockets(rider._id, "LOGOUT_ALL_DEVICES").catch(() => {});
+
+    clearRiderAuthCookies(req, res, {
+      sessionId: req.riderSessionId || extractRequestedSessionId(req),
+    });
 
     await logRiderActivity({
       riderId: rider._id,
@@ -1177,11 +1408,10 @@ export async function changeRiderPassword(req, res) {
       }
     );
 
-    const { accessToken, csrfToken, expiresAt } = await createSessionAndCookies(
-      req,
-      res,
-      rider
-    );
+    await disconnectAllRiderSockets(rider._id, "PASSWORD_CHANGED").catch(() => {});
+
+    const { accessToken, csrfToken, sessionId, expiresAt, expiresInSeconds } =
+      await createSessionAndCookies(req, res, rider);
 
     await logRiderActivity({
       riderId: rider._id,
@@ -1197,10 +1427,12 @@ export async function changeRiderPassword(req, res) {
     return res.status(200).json({
       success: true,
       message: "Password updated successfully.",
+      sessionId,
       accessToken,
       csrfToken,
       mustChangePassword: false,
-      expiresInSeconds: 720,
+      expiresInSeconds,
+      sessionExpiresAt: expiresAt,
       refreshExpiresAt: expiresAt,
     });
   } catch (err) {
@@ -1455,7 +1687,10 @@ export async function resetRiderPasswordWithToken(req, res) {
       }
     );
 
-    clearRiderAuthCookies(req, res);
+    await disconnectAllRiderSockets(rider._id, "PASSWORD_RESET").catch(() => {});
+    clearRiderAuthCookies(req, res, {
+      sessionId: extractRequestedSessionId(req),
+    });
 
     await logRiderActivity({
       riderId: rider._id,
@@ -1487,8 +1722,16 @@ export async function getRiderMe(req, res) {
       expiresAt: { $gt: new Date() },
     });
 
+    const sessionExpiresAt = req.riderSessionExpiresAt || null;
+    const expiresInSeconds = sessionExpiresAt
+      ? Math.max(0, Math.floor((new Date(sessionExpiresAt).getTime() - Date.now()) / 1000))
+      : null;
+
     return res.status(200).json({
       success: true,
+      sessionId: req.riderSessionId || null,
+      sessionExpiresAt,
+      expiresInSeconds,
       rider: sanitizeRider(rider),
       activeSessionsCount,
     });
@@ -1533,10 +1776,10 @@ export async function listRiderSessions(req, res) {
       sessions: sessions.map((s) => ({
         id: s.sessionId || String(s._id),
         sessionId: s.sessionId,
-        deviceLabel: formatSessionDeviceLabel(s.userAgent),
-        ipAddress: s.ipAddress || null,
+        deviceLabel: s.deviceInfo?.label || formatSessionDeviceLabel(s.userAgent),
+        ipAddress: s.ipAddress || s.deviceInfo?.ipAddress || null,
         userAgent: s.userAgent || null,
-        lastActiveAt: s.lastUsedAt || s.updatedAt || s.createdAt,
+        lastActiveAt: s.lastActiveAt || s.lastUsedAt || s.updatedAt || s.createdAt,
         createdAt: s.createdAt,
         isCurrent: Boolean(currentSessionId && s.sessionId === currentSessionId),
       })),
@@ -1592,8 +1835,13 @@ export async function revokeRiderSessionById(req, res) {
     }
 
     if (req.riderSessionId && revoked.sessionId === req.riderSessionId) {
-      clearRiderAuthCookies(req, res);
+      clearRiderAuthCookies(req, res, { sessionId: revoked.sessionId });
     }
+
+    await disconnectRiderSessionSocket(
+      revoked.sessionId,
+      "USER_REVOKED_SESSION"
+    ).catch(() => {});
 
     await logRiderActivity({
       riderId: req.rider._id,

@@ -1,5 +1,6 @@
 import logger from "../utils/logger.js";
 import { getDOSql, isCloudflareWorker } from "../utils/runtime.js";
+import { getTrustedClientIp } from "../utils/clientIp.js";
 
 // In-memory fallback map for Node.js tests / non-DO runtimes
 const memoryFallbackStore = new Map();
@@ -21,13 +22,7 @@ if (!isCloudflareWorker()) {
   if (timer.unref) timer.unref();
 }
 
-const resolveClientIp = (req) => {
-  const cfIp = req.headers?.["cf-connecting-ip"];
-  if (typeof cfIp === "string" && cfIp.trim()) return cfIp.trim();
-  const xff = req.headers?.["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim()) return xff.split(",")[0].trim();
-  return req.ip || "global";
-};
+const resolveClientIp = (req) => getTrustedClientIp(req);
 
 function incrementDurableRateLimit(sql, key, windowSeconds) {
   const now = Date.now();
@@ -67,25 +62,37 @@ export const createRedisRateLimiter = ({
   prefix = "ratelimit",
   windowSeconds = 60,
   max = 60,
+  code = "RATE_LIMIT_EXCEEDED",
   message = "Too many requests. Please try again later.",
   keyGenerator = resolveClientIp,
+  skip = null,
 }) => {
   return async (req, res, next) => {
     try {
+      if (typeof skip === "function" && skip(req)) {
+        return next();
+      }
+
       const identifier = keyGenerator(req);
       const key = `${prefix}:${identifier}`;
       const sql = getDOSql();
 
       if (sql) {
-        const { count } = incrementDurableRateLimit(sql, key, windowSeconds);
+        const { count, resetAt } = incrementDurableRateLimit(sql, key, windowSeconds);
+        const resetEpochSec = Math.ceil(resetAt / 1000);
+        const retryAfterSeconds = Math.max(1, Math.ceil((resetAt - Date.now()) / 1000));
         res.setHeader("X-RateLimit-Limit", max);
         res.setHeader("X-RateLimit-Remaining", Math.max(0, max - count));
+        res.setHeader("X-RateLimit-Reset", resetEpochSec);
 
         if (count > max) {
           logger.warn(`DO rate limit exceeded for ${key}: ${count}/${max}`);
+          res.setHeader("Retry-After", String(retryAfterSeconds));
           return res.status(429).json({
             success: false,
+            code,
             message,
+            retryAfterSeconds,
           });
         }
         return next();
@@ -99,26 +106,36 @@ export const createRedisRateLimiter = ({
       const existing = memoryFallbackStore.get(key);
 
       if (!existing || existing.resetTime <= now) {
+        const resetTime = now + windowSeconds * 1000;
         memoryFallbackStore.set(key, {
           count: 1,
-          resetTime: now + windowSeconds * 1000,
+          resetTime,
         });
         res.setHeader("X-RateLimit-Limit", max);
         res.setHeader("X-RateLimit-Remaining", Math.max(0, max - 1));
+        res.setHeader("X-RateLimit-Reset", Math.ceil(resetTime / 1000));
         return next();
       }
 
       existing.count += 1;
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((existing.resetTime - now) / 1000)
+      );
       res.setHeader("X-RateLimit-Limit", max);
       res.setHeader("X-RateLimit-Remaining", Math.max(0, max - existing.count));
+      res.setHeader("X-RateLimit-Reset", Math.ceil(existing.resetTime / 1000));
 
       if (existing.count > max) {
         logger.warn(
           `Rate limit (memory fallback) exceeded for ${key}: ${existing.count}/${max}`
         );
+        res.setHeader("Retry-After", String(retryAfterSeconds));
         return res.status(429).json({
           success: false,
+          code,
           message,
+          retryAfterSeconds,
         });
       }
 

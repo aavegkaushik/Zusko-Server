@@ -7,6 +7,7 @@ let activeWorkerRuntime = {
   env: null,
   sql: null,
   wsBroadcaster: null,
+  wsDisconnector: null,
   wsStatsGetter: null,
 };
 
@@ -118,6 +119,7 @@ export function getWorkerContext() {
     env: scoped.env || activeWorkerRuntime.env,
     sql: scoped.sql || activeWorkerRuntime.sql,
     wsBroadcaster: scoped.wsBroadcaster || activeWorkerRuntime.wsBroadcaster,
+    wsDisconnector: scoped.wsDisconnector || activeWorkerRuntime.wsDisconnector,
     wsStatsGetter: scoped.wsStatsGetter || activeWorkerRuntime.wsStatsGetter,
   };
 }
@@ -132,6 +134,10 @@ export function getDOSql() {
 
 export function getWsBroadcaster() {
   return getWorkerContext()?.wsBroadcaster || null;
+}
+
+export function getWsDisconnector() {
+  return getWorkerContext()?.wsDisconnector || null;
 }
 
 export function getWsStats() {
