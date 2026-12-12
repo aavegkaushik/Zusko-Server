@@ -8,6 +8,8 @@ import {
   updateOrderStatus,
   rateOrder,
   createOrder,
+  createCheckoutQuoteHandler,
+  getCheckoutQuoteHandler,
   getDeliveryEstimate,
   getCancellationFeedbackInfo,
   submitCancellationFeedback,
@@ -25,6 +27,8 @@ router.get("/history", protect, getOrderHistory);
 
 // Order Placement & Estimations
 router.post("/delivery-estimate", protect, getDeliveryEstimate);
+router.post("/checkout-quote", protect, createCheckoutQuoteHandler);
+router.get("/checkout-quote/:quoteId", protect, getCheckoutQuoteHandler);
 router.post("/create", protect, createOrder);
 
 // Customer cancellation feedback (supports JWT OR signed HMAC token from email)

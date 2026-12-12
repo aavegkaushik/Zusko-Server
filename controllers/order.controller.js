@@ -27,10 +27,21 @@ import {
 } from "../queues/queueManager.js";
 import Pricing from "../models/Pricing.js";
 import Promotion from "../models/Promotion.js";
+import CheckoutQuote from "../models/CheckoutQuote.js";
 import {
   isPromotionActive,
   calculateItemPromotionalPricing,
 } from "../utils/promotionCalculator.js";
+import {
+  computeAuthoritativeOrderPricing,
+  detectPriceOrQuoteChanges,
+  createCheckoutQuote,
+  validateCheckoutQuoteAndDetectDrift,
+  reconcilePostInitiationPriceMismatch,
+  logPriceValidationEvent,
+  toPaise,
+  PRICE_CHANGED_MESSAGE,
+} from "../services/checkoutQuoteService.js";
 import mongoose from "mongoose";
 import crypto from "crypto";
 import { refundPayment, razorpay } from "./payment.controller.js";
@@ -760,11 +771,151 @@ export const rateOrder = async (req, res) => {
 
 
 // =========================================================
+// CREATE / VALIDATE SERVER-SIDE CHECKOUT QUOTE
+// =========================================================
+export const createCheckoutQuoteHandler = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Authentication required" });
+    }
+
+    const {
+      items,
+      address,
+      pickup = {},
+      couponCode = "",
+      originalTotal,
+      promotionalDiscount,
+      deliveryFee,
+      handlingFee,
+      customSlotFee,
+      discount,
+      total,
+      expectedTotal,
+      checkClientDrift = true,
+    } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ success: false, message: "No items in cart" });
+    }
+
+    if (!address || typeof address !== "object") {
+      return res.status(400).json({
+        success: false,
+        code: "ADDRESS_REQUIRED",
+        message: "Delivery address is required",
+      });
+    }
+
+    const clientSummary = {
+      originalTotal,
+      promotionalDiscount,
+      deliveryFee,
+      handlingFee,
+      customSlotFee,
+      couponCode: couponCode || "",
+      discount,
+      total: expectedTotal ?? total,
+    };
+
+    const result = await createCheckoutQuote({
+      user: req.user,
+      items,
+      address,
+      pickup,
+      couponCode,
+      clientSummary,
+      checkClientDrift: Boolean(checkClientDrift),
+    });
+
+    if (result.priceChanged) {
+      return res.status(409).json({
+        success: false,
+        code: "PRICE_CHANGED",
+        message: PRICE_CHANGED_MESSAGE,
+        changedItems: result.drift.changedItems,
+        changedCharges: result.drift.changedCharges,
+        couponChange: result.drift.couponChange,
+        previousTotal: result.drift.previousTotal,
+        latestTotal: result.drift.latestTotal,
+        latestBreakdown: result.drift.latestBreakdown,
+        requiresReorder: true,
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: "Checkout quote locked",
+      data: result.quote,
+    });
+  } catch (error) {
+    if (error.code === "OUTSIDE_SERVICE_AREA") {
+      return res.status(400).json({
+        success: false,
+        code: "OUTSIDE_SERVICE_AREA",
+        message: "We are not serving in this area yet",
+      });
+    }
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code || "QUOTE_ERROR",
+      message: error.message || "Unable to create checkout quote",
+    });
+  }
+};
+
+export const getCheckoutQuoteHandler = async (req, res) => {
+  try {
+    const validation = await validateCheckoutQuoteAndDetectDrift({
+      quoteId: req.params.quoteId,
+      user: req.user,
+      stage: "CHECKOUT_QUOTE",
+    });
+
+    if (!validation.ok) {
+      if (validation.code === "PRICE_CHANGED") {
+        return res.status(409).json({
+          success: false,
+          code: "PRICE_CHANGED",
+          message: validation.message,
+          changedItems: validation.drift.changedItems,
+          changedCharges: validation.drift.changedCharges,
+          couponChange: validation.drift.couponChange,
+          previousTotal: validation.drift.previousTotal,
+          latestTotal: validation.drift.latestTotal,
+          latestBreakdown: validation.drift.latestBreakdown,
+          requiresReorder: true,
+        });
+      }
+      return res.status(validation.statusCode || 409).json({
+        success: false,
+        code: validation.code || "QUOTE_EXPIRED",
+        message: validation.message,
+        orderId: validation.orderId || null,
+        requiresReorder: true,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: validation.quote,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Unable to verify checkout quote",
+    });
+  }
+};
+
+// =========================================================
 // CREATE ORDER
 // =========================================================
 export const createOrder = async (req, res) => {
   try {
     const {
+      quoteId: rawQuoteId,
       customerName,
       customerPhone,
       pickupContact,
@@ -824,347 +975,234 @@ export const createOrder = async (req, res) => {
     // RECALCULATE PRICES USING TRUSTED DATABASE RECORDS
     // NEVER TRUST FRONTEND-SUBMITTED PRICES, DISCOUNTS OR TOTALS
     // =======================================================
-    const now = new Date();
+    const requestedQuoteId = String(rawQuoteId || "").trim();
+    const linkedRazorpayOrderId = payment?.razorpayOrderId || null;
 
-    // 1. Fetch active promotions from MongoDB
-    let activePromotions = [];
-    try {
-      activePromotions = await Promotion.find({
-        isActive: true,
-        $and: [
-          { $or: [{ startDate: null }, { startDate: { $lte: now } }] },
-          { $or: [{ endDate: null }, { endDate: { $gte: now } }] },
-        ],
-      })
-        .sort({ priority: -1, updatedAt: -1 })
-        .lean();
-    } catch (promoErr) {
-      console.warn("Could not query promotions for checkout:", promoErr.message);
-      activePromotions = [];
-    }
-
-    // 2. Fetch Pricing documents from MongoDB for all items
-    const pricingIds = items
-      .map((it) => it.pricingId || it.clothId || it._id)
-      .filter((id) => id && mongoose.isValidObjectId(id));
-
-    const itemNames = items
-      .map((it) => (typeof it.name === "string" ? it.name.trim() : ""))
-      .filter(Boolean);
-
-    const pricingDocs = await Pricing.find({
-      $or: [
-        ...(pricingIds.length ? [{ _id: { $in: pricingIds } }] : []),
-        ...(itemNames.length ? [{ name: { $in: itemNames } }] : []),
-      ],
-    }).lean();
-
-    const findPricingDoc = (item) => {
-      const targetId = String(item.pricingId || item.clothId || item._id || "");
-      if (targetId) {
-        const found = pricingDocs.find((p) => String(p._id) === targetId);
-        if (found) return found;
-      }
-      return (
-        pricingDocs.find(
-          (p) =>
-            p.name?.trim().toLowerCase() === String(item.name || "").trim().toLowerCase() &&
-            p.service === item.service &&
-            (item.service === "Dry Clean"
-              ? (p.careLevel || "regular") === (item.careLevel || "regular")
-              : true) &&
-            (item.category ? p.category === item.category : true)
-        ) ||
-        pricingDocs.find(
-          (p) =>
-            p.name?.trim().toLowerCase() === String(item.name || "").trim().toLowerCase() &&
-            p.service === item.service
-        )
-      );
-    };
-
-    // 3. Format items and permanently snapshot prices and promotion data
-    const formattedItems = [];
-    for (const item of items) {
-      const qty = Math.max(1, Math.floor(Number(item.qty || item.quantity || 1)));
-      const pricingDoc = findPricingDoc(item);
-
-      if (!pricingDoc) {
-        return res.status(400).json({
+    let linkedQuote = null;
+    if (requestedQuoteId) {
+      linkedQuote = await CheckoutQuote.findOne({ quoteId: requestedQuoteId });
+      if (!linkedQuote) {
+        return res.status(404).json({
           success: false,
-          message: `Item not available in pricing catalog: ${item.name || "Unknown item"}`,
+          code: "QUOTE_NOT_FOUND",
+          message: "Checkout quote not found or expired. Please review your cart.",
+          requiresReorder: true,
         });
       }
-
-      // Compute dynamic discount using trusted original price from database
-      const promoPricing = calculateItemPromotionalPricing(
-        pricingDoc,
-        activePromotions,
-        now
-      );
-
-      const originalUnitPrice = Number(pricingDoc.price) || 0;
-      const discountAmount = Number(promoPricing.discountAmount) || 0;
-      const discountPercentage = Number(promoPricing.discountPercentage) || 0;
-      const finalUnitPrice = Number(promoPricing.finalPrice) || originalUnitPrice;
-      const lineTotal = Math.round(finalUnitPrice * qty * 100) / 100;
-      const originalLineTotal = Math.round(originalUnitPrice * qty * 100) / 100;
-
-      formattedItems.push({
-        clothId: pricingDoc._id,
-        pricingId: pricingDoc._id,
-        name: pricingDoc.name,
-        service: pricingDoc.service,
-        category: pricingDoc.category || item.category || "",
-        variant: pricingDoc.variant || item.variant || "",
-        careLevel:
-          pricingDoc.service === "Dry Clean"
-            ? item.careLevel === "premium" || pricingDoc.careLevel === "premium"
-              ? "premium"
-              : "regular"
-            : "regular",
-        qty,
-        originalPrice: originalUnitPrice,
-        discountPercentage,
-        discountAmount,
-        finalPrice: finalUnitPrice,
-        price: finalUnitPrice, // Maintains backward compatibility for invoice/tracking
-        lineTotal,
-        originalLineTotal,
-        appliedPromotionName: promoPricing.appliedPromotionName || "",
-        appliedPromotion: promoPricing.appliedPromotion || null,
-      });
+    } else if (linkedRazorpayOrderId) {
+      linkedQuote = await CheckoutQuote.findOne({ razorpayOrderId: linkedRazorpayOrderId });
     }
 
-    if (formattedItems.length === 0) {
+    if (linkedQuote) {
+      if (String(linkedQuote.customerId) !== String(userId)) {
+        return res.status(403).json({
+          success: false,
+          code: "FORBIDDEN_QUOTE_ACCESS",
+          message: "You are not authorized to use this checkout quote.",
+        });
+      }
+      if (linkedQuote.status === "CONSUMED" && linkedQuote.consumedOrderId) {
+        const existingOrder = await Order.findById(linkedQuote.consumedOrderId);
+        if (existingOrder) {
+          return res.status(200).json({
+            success: true,
+            message: "Order already placed successfully",
+            data: existingOrder,
+          });
+        }
+      }
+      if (
+        linkedQuote.status === "SUPERSEDED" ||
+        linkedQuote.status === "CANCELLED" ||
+        linkedQuote.status === "EXPIRED" ||
+        (linkedQuote.expiresAt && new Date(linkedQuote.expiresAt).getTime() <= Date.now())
+      ) {
+        if (linkedQuote.status === "ACTIVE" || linkedQuote.status === "PAYMENT_INITIATED") {
+          await CheckoutQuote.updateOne(
+            { _id: linkedQuote._id },
+            { $set: { status: "EXPIRED" } }
+          );
+        }
+        return res.status(409).json({
+          success: false,
+          code: "QUOTE_EXPIRED",
+          message: "Your checkout session has expired. Please review updated cart prices.",
+          requiresReorder: true,
+        });
+      }
+    }
+
+    let livePricing;
+    try {
+      livePricing = await computeAuthoritativeOrderPricing({
+        user: req.user,
+        items: linkedQuote ? linkedQuote.items : items,
+        address,
+        pickup,
+        couponCode: linkedQuote
+          ? linkedQuote.pricingSummary?.couponCode || couponCode || ""
+          : couponCode || "",
+        paymentMethod: payment?.method || null,
+      });
+    } catch (pricingErr) {
+      if (pricingErr.code === "OUTSIDE_SERVICE_AREA") {
+        return res.status(400).json({
+          success: false,
+          code: "OUTSIDE_SERVICE_AREA",
+          message: "We are not serving in this area yet",
+        });
+      }
+      throw pricingErr;
+    }
+
+    if (livePricing.computedItems.length === 0 && livePricing.unavailableItems.length === 0) {
       return res.status(400).json({
         success: false,
         message: "No valid items in order",
       });
     }
 
-    // Server-side subtotal recalculation - NEVER trust client prices
-    const originalTotal =
-      Math.round(
-        formattedItems.reduce((sum, item) => sum + item.originalLineTotal, 0) * 100
-      ) / 100;
+    const formattedItems = livePricing.computedItems;
+    const originalTotal = livePricing.originalTotal;
+    const discountedSubtotal = livePricing.discountedSubtotal;
+    const promotionalDiscount = livePricing.promotionalDiscount;
+    const deliveryCalculation = livePricing.deliveryCalculation;
+    const serverDeliveryFee = livePricing.deliveryFee;
+    const roadDistanceKm = livePricing.roadDistanceKm;
+    const deliveryRatePerKm = livePricing.deliveryRatePerKm;
+    const handlingFee = livePricing.handlingFee;
+    const customSlotFee = livePricing.customSlotFee;
+    const isCustomSlot = livePricing.isCustomSlot;
+    const discount = livePricing.couponDiscount;
+    const appliedCoupon = livePricing.appliedCoupon;
+    const finalAmount = livePricing.finalAmount;
 
-    const discountedSubtotal =
-      Math.round(
-        formattedItems.reduce((sum, item) => sum + item.lineTotal, 0) * 100
-      ) / 100;
-
-    const promotionalDiscount =
-      Math.round((originalTotal - discountedSubtotal) * 100) / 100;
-
-    if (!Number.isFinite(discountedSubtotal) || discountedSubtotal < 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid order amount",
-      });
-    }
-
-    // =======================================================
-    // GET CUSTOMER LOCATION
-    // =======================================================
-    const latitude =
-      address?.location?.latitude ??
-      address?.lat;
-
-    const longitude =
-      address?.location?.longitude ??
-      address?.lng;
-
+    // Preserve explicit 400 error if a fresh caller applies an invalid coupon with no prior discount expectation
+    const clientExpectedDiscount = Number(req.body.discount || 0);
     if (
-      latitude === undefined ||
-      latitude === null ||
-      longitude === undefined ||
-      longitude === null ||
-      !Number.isFinite(Number(latitude)) ||
-      !Number.isFinite(Number(longitude))
+      !linkedQuote &&
+      livePricing.couponCode &&
+      livePricing.couponStatus !== "APPLIED" &&
+      clientExpectedDiscount <= 0 &&
+      !(req.body.total || req.body.expectedTotal)
     ) {
       return res.status(400).json({
         success: false,
-        code: "LOCATION_REQUIRED",
-        message:
-          "Please select a valid delivery location",
+        code:
+          livePricing.couponStatus === "PROMOTION_NO_STACKING"
+            ? "PROMOTION_NO_STACKING"
+            : undefined,
+        message: livePricing.couponFailureReason || "Coupon is not valid",
       });
     }
 
-    // =======================================================
-    // SERVER-SIDE DELIVERY CALCULATION
-    // =======================================================
-    let deliveryCalculation;
+    const clientSummary = {
+      total: req.body.total ?? req.body.expectedTotal,
+      deliveryFee: req.body.deliveryFee,
+      handlingFee: req.body.handlingFee,
+      customSlotFee: req.body.customSlotFee,
+      promotionalDiscount: req.body.promotionalDiscount,
+      couponCode: couponCode || "",
+      discount: req.body.discount,
+    };
 
-    try {
-      deliveryCalculation =
-        await calculateDelivery({
-          latitude: Number(latitude),
-          longitude: Number(longitude),
-          orderValue: discountedSubtotal,
-        });
-    } catch (error) {
-      if (
-        error.code ===
-        "OUTSIDE_SERVICE_AREA"
-      ) {
-        return res.status(400).json({
-          success: false,
-          code: "OUTSIDE_SERVICE_AREA",
-          message:
-            "We are not serving in this area yet",
-        });
+    const drift = detectPriceOrQuoteChanges({
+      quotedSnapshot: linkedQuote,
+      clientItems: items,
+      clientSummary,
+      liveCalculation: livePricing,
+    });
+
+    if (drift.hasChanges) {
+      // Check if an online Razorpay payment was ALREADY captured before discovering the price drift
+      const rzpPayId = payment?.razorpayPaymentId || payment?.transactionId || null;
+      const rzpOrdId = payment?.razorpayOrderId || null;
+      const rzpSig = payment?.razorpaySignature || null;
+
+      if (payment?.method === "ONLINE" && rzpPayId && rzpOrdId && rzpSig) {
+        const sigBody = `${rzpOrdId}|${rzpPayId}`;
+        const expectedSig = crypto
+          .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET || "dummy_secret")
+          .update(sigBody)
+          .digest("hex");
+
+        let confirmedPaidPaise = 0;
+        if (expectedSig === rzpSig) {
+          confirmedPaidPaise =
+            Number(linkedQuote?.razorpayOrderAmountPaise || 0) ||
+            toPaise(drift.previousTotal || payment?.amount || 0);
+          try {
+            const pDetails = await razorpay.payments.fetch(rzpPayId);
+            if (pDetails && (pDetails.status === "captured" || pDetails.status === "authorized")) {
+              confirmedPaidPaise = Number(pDetails.amount || confirmedPaidPaise);
+            }
+          } catch {
+            // Fallback to recorded gateway paise amount for reconciliation
+          }
+
+          const reconciliation = await reconcilePostInitiationPriceMismatch({
+            quote: linkedQuote,
+            customerId: userId,
+            razorpayOrderId: rzpOrdId,
+            razorpayPaymentId: rzpPayId,
+            paidAmountPaise: confirmedPaidPaise,
+            liveCalculation: livePricing,
+            drift,
+            stage: "ORDER_CREATE",
+          });
+
+          return res.status(409).json({
+            success: false,
+            code: "PRICE_CHANGED_AFTER_PAYMENT",
+            message:
+              "Prices changed while your payment was being confirmed. We prevented an incorrectly priced order and initiated a full refund/reconciliation.",
+            refundInitiated: reconciliation.refundInitiated,
+            reconciliationStatus: reconciliation.reconciliationStatus,
+            refundId: reconciliation.refundId,
+            paymentId: rzpPayId,
+            changedItems: drift.changedItems,
+            changedCharges: drift.changedCharges,
+            couponChange: drift.couponChange,
+            previousTotal: drift.previousTotal,
+            latestTotal: drift.latestTotal,
+            latestBreakdown: drift.latestBreakdown,
+            requiresReorder: true,
+          });
+        }
       }
 
-      throw error;
-    }
-
-    const serverDeliveryFee =
-      discountedSubtotal >= 499
-        ? 0
-        : Number(
-            deliveryCalculation?.deliveryFee || 0
-          );
-
-    const roadDistanceKm =
-      Number(
-        deliveryCalculation?.distanceKm || 0
-      );
-
-    const deliveryRatePerKm =
-      Number(
-        deliveryCalculation?.ratePerKm || 0
-      );
-
-    // =======================================================
-    // HANDLING FEE
-    // =======================================================
-    const handlingFee =
-      discountedSubtotal > 0 ? 15 : 0;
-
-    // =======================================================
-    // CUSTOM PICKUP SLOT FEE (₹99)
-    // =======================================================
-    const isCustomSlot = Boolean(pickup?.isCustomSlot);
-    const customSlotFee =
-      isCustomSlot && discountedSubtotal > 0 ? 99 : 0;
-
-    // =======================================================
-    // COUPON VALIDATION & STACKING PREVENTION
-    // =======================================================
-    let discount = 0;
-    let appliedCoupon = null;
-
-    if (
-      couponCode &&
-      String(couponCode).trim()
-    ) {
-      const normalizedCode =
-        String(couponCode)
-          .trim()
-          .toUpperCase();
-
-      // Check stacking restriction:
-      // Prevent stacking of promotional discounts and coupons
-      const hasDiscountedItems = formattedItems.some(
-        (it) =>
-          Number(it.discountAmount) > 0 ||
-          Boolean(it.appliedPromotion) ||
-          (it.originalPrice && it.finalPrice < it.originalPrice)
-      );
-
-      if (promotionalDiscount > 0 || hasDiscountedItems) {
-        return res.status(400).json({
-          success: false,
-          code: "PROMOTION_NO_STACKING",
-          message:
-            "Coupons cannot be applied to already discounted items",
-        });
-      }
-
-      const coupon =
-        await Coupon.findOne({
-          code: normalizedCode,
-          isActive: true,
-        });
-
-      if (!coupon) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid or inactive coupon",
-        });
-      }
-
-      // Use centralized coupon eligibility logic against trusted discountedSubtotal
-      const eligibility =
-        await checkEligibility(
-          coupon,
-          req.user,
-          discountedSubtotal,
-          formattedItems
+      if (linkedQuote) {
+        await CheckoutQuote.updateOne(
+          { _id: linkedQuote._id, status: { $in: ["ACTIVE", "PAYMENT_INITIATED"] } },
+          { $set: { status: "SUPERSEDED", processingLockUntil: null } }
         );
-
-      if (!eligibility.eligible) {
-        return res.status(400).json({
-          success: false,
-          message:
-            eligibility.message ||
-            "Coupon is not valid",
-        });
       }
 
-      discount =
-        Math.round(
-          Number(
-            eligibility.discount || 0
-          ) * 100
-        ) / 100;
+      await logPriceValidationEvent({
+        quoteId: linkedQuote?.quoteId || "",
+        customerId: userId,
+        stage: "ORDER_CREATE",
+        action: "BLOCKED_PRICE_CHANGED",
+        previousTotal: drift.previousTotal,
+        latestTotal: drift.latestTotal,
+        changedItems: drift.changedItems,
+        changedCharges: drift.changedCharges,
+        razorpayOrderId: rzpOrdId || "",
+        details: "Order creation blocked due to live database price mismatch",
+      });
 
-      appliedCoupon = coupon;
-    }
-
-    // =======================================================
-    // FINAL TOTAL
-    // =======================================================
-    const finalAmount =
-      Math.max(
-        Math.round(
-          (
-            discountedSubtotal +
-            serverDeliveryFee +
-            handlingFee +
-            customSlotFee -
-            discount
-          ) * 100
-        ) / 100,
-        0
-      );
-
-    // =======================================================
-    // PRICE CHANGE / PROMOTION DESYNC DETECTION
-    // =======================================================
-    // If client provided total or expectedTotal and it significantly differs (> 1 INR)
-    // from database-calculated finalAmount, notify client with latest calculated details
-    const clientExpectedTotal = Number(req.body.total ?? req.body.expectedTotal);
-    if (Number.isFinite(clientExpectedTotal) && clientExpectedTotal > 0) {
-      const diff = Math.abs(clientExpectedTotal - finalAmount);
-      if (diff > 1.0) {
-        return res.status(409).json({
-          success: false,
-          code: "PRICE_CHANGED",
-          message:
-            "Item pricing or active promotional discounts have updated. Your cart total has been refreshed.",
-          previousTotal: clientExpectedTotal,
-          latestTotal: finalAmount,
-          discountedSubtotal,
-          promotionalDiscount,
-          deliveryFee: serverDeliveryFee,
-          handlingFee,
-          customSlotFee,
-          discount,
-        });
-      }
+      return res.status(409).json({
+        success: false,
+        code: "PRICE_CHANGED",
+        message: PRICE_CHANGED_MESSAGE,
+        changedItems: drift.changedItems,
+        changedCharges: drift.changedCharges,
+        couponChange: drift.couponChange,
+        previousTotal: drift.previousTotal,
+        latestTotal: drift.latestTotal,
+        latestBreakdown: drift.latestBreakdown,
+        requiresReorder: true,
+      });
     }
 
     // =======================================================
@@ -1424,6 +1462,10 @@ export const createOrder = async (req, res) => {
           couponId:
             appliedCoupon?._id ||
             null,
+
+          quoteId: linkedQuote?.quoteId || null,
+
+          pricingVersionHash: livePricing.pricingVersionHash,
         },
 
         history: [
@@ -1442,6 +1484,19 @@ export const createOrder = async (req, res) => {
           },
         ],
       });
+
+    if (linkedQuote) {
+      await CheckoutQuote.updateOne(
+        { _id: linkedQuote._id },
+        {
+          $set: {
+            status: "CONSUMED",
+            consumedOrderId: order._id,
+            processingLockUntil: null,
+          },
+        }
+      ).catch(() => {});
+    }
 
     // =======================================================
     // AUTO SAVE CUSTOMER ADDRESS

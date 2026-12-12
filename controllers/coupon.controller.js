@@ -916,15 +916,20 @@ export const getAvailableCoupons =
         req.query.paymentMethod ||
         null;
 
+      const bypassCache =
+        req.query?.fresh === "true" || req.query?.nocache === "true";
+
       const itemsKey = typeof req.query.items === "string" ? req.query.items.slice(0, 100) : "";
       const cacheKey = `coupons:available:${user?._id || "guest"}:${total}:${itemsKey}:${paymentMethod || ""}`;
 
-      const cached = await getCache(cacheKey);
-      if (cached) {
-        return res.json({
-          success: true,
-          coupons: cached,
-        });
+      if (!bypassCache) {
+        const cached = await getCache(cacheKey);
+        if (cached) {
+          return res.json({
+            success: true,
+            coupons: cached,
+          });
+        }
       }
 
       // If cart contains already discounted items, coupons are not eligible and should not be shown

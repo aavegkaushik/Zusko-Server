@@ -9,12 +9,19 @@
 // 5. Serviceability verified using OpenStreetMap Nominatim
 // 6. Zusko reference location = Jail Churaha, Jhansi
 // =========================================================
+import mongoose from "mongoose";
 import { getCache, setCache } from "../utils/cache.js";
 
 const ZUSKO_LOCATION = {
   latitude: 25.4492572,
   longitude: 78.5599835,
 };
+
+let testDeliveryCalculatorOverride = null;
+
+export function setTestDeliveryCalculator(fn) {
+  testDeliveryCalculatorOverride = typeof fn === "function" ? fn : null;
+}
 
 // =========================================================
 // DELIVERY CONFIG
@@ -28,6 +35,46 @@ export const FREE_DELIVERY_THRESHOLD = 499;
 
 // Backward compatibility if other files import MIN_ORDER_VALUE.
 export const MIN_ORDER_VALUE = FREE_DELIVERY_THRESHOLD;
+
+export const DEFAULT_HANDLING_FEE = 15;
+export const DEFAULT_CUSTOM_SLOT_FEE = 99;
+
+export const getActiveDeliveryPricingConfig = async () => {
+  const defaults = {
+    deliveryRatePerKm: DELIVERY_RATE_PER_KM,
+    freeDeliveryThreshold: FREE_DELIVERY_THRESHOLD,
+    handlingFee: DEFAULT_HANDLING_FEE,
+    customSlotFee: DEFAULT_CUSTOM_SLOT_FEE,
+  };
+
+  try {
+    if (mongoose.connection?.readyState !== 1 || !mongoose.connection?.db) {
+      return defaults;
+    }
+    const doc = await mongoose.connection.db
+      .collection("pricing_settings")
+      .findOne({ key: "default", isActive: { $ne: false } });
+
+    if (!doc) return defaults;
+
+    return {
+      deliveryRatePerKm: Number.isFinite(Number(doc.deliveryRatePerKm))
+        ? Number(doc.deliveryRatePerKm)
+        : defaults.deliveryRatePerKm,
+      freeDeliveryThreshold: Number.isFinite(Number(doc.freeDeliveryThreshold))
+        ? Number(doc.freeDeliveryThreshold)
+        : defaults.freeDeliveryThreshold,
+      handlingFee: Number.isFinite(Number(doc.handlingFee))
+        ? Number(doc.handlingFee)
+        : defaults.handlingFee,
+      customSlotFee: Number.isFinite(Number(doc.customSlotFee))
+        ? Number(doc.customSlotFee)
+        : defaults.customSlotFee,
+    };
+  } catch {
+    return defaults;
+  }
+};
 
 // =========================================================
 // EXTERNAL SERVICES
@@ -488,10 +535,17 @@ export const getRoadDistanceKm = async (
 
 export const calculateDeliveryFee = (
   distanceKm,
-  orderValue
+  orderValue,
+  options = {}
 ) => {
   const distance = Number(distanceKm);
   const value = Number(orderValue);
+  const threshold = Number.isFinite(Number(options.freeDeliveryThreshold))
+    ? Number(options.freeDeliveryThreshold)
+    : FREE_DELIVERY_THRESHOLD;
+  const rate = Number.isFinite(Number(options.deliveryRatePerKm))
+    ? Number(options.deliveryRatePerKm)
+    : DELIVERY_RATE_PER_KM;
 
   if (
     !Number.isFinite(distance) ||
@@ -511,20 +565,15 @@ export const calculateDeliveryFee = (
     );
   }
 
-  // ₹500 or above = FREE DELIVERY
-  if (
-    value >= FREE_DELIVERY_THRESHOLD
-  ) {
+  // Threshold or above = FREE DELIVERY
+  if (value >= threshold) {
     return 0;
   }
 
-  // Below ₹500 = ₹4.72 per road KM
-  const fee =
-    distance * DELIVERY_RATE_PER_KM;
+  // Below threshold = rate per road KM
+  const fee = distance * rate;
 
-  return Number(
-    fee.toFixed(2)
-  );
+  return Number(fee.toFixed(2));
 };
 
 // =========================================================
@@ -536,6 +585,17 @@ export const calculateDelivery = async ({
   longitude,
   orderValue,
 }) => {
+  const config = await getActiveDeliveryPricingConfig();
+
+  if (testDeliveryCalculatorOverride && process.env.NODE_ENV === "test") {
+    return testDeliveryCalculatorOverride({
+      latitude,
+      longitude,
+      orderValue,
+      config,
+    });
+  }
+
   // -------------------------------------------------------
   // 1. VALIDATE GPS
   // -------------------------------------------------------
@@ -608,7 +668,8 @@ export const calculateDelivery = async ({
   const deliveryFee =
     calculateDeliveryFee(
       distanceKm,
-      numericOrderValue
+      numericOrderValue,
+      config
     );
 
   // -------------------------------------------------------
@@ -650,12 +711,14 @@ export const calculateDelivery = async ({
 
     distanceKm,
 
-    ratePerKm:
-      DELIVERY_RATE_PER_KM,
+    ratePerKm: config.deliveryRatePerKm,
 
     deliveryFee,
 
-    freeDeliveryThreshold:
-      FREE_DELIVERY_THRESHOLD,
+    freeDeliveryThreshold: config.freeDeliveryThreshold,
+
+    handlingFee: config.handlingFee,
+
+    customSlotFee: config.customSlotFee,
   };
 };
