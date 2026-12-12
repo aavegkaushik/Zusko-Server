@@ -33,6 +33,10 @@ import {
   invalidateCacheByAdmin,
   getCacheMetricsByAdmin,
 } from "../controllers/adminRider.controller.js";
+import {
+  getOrderEmailNotificationLogs,
+  retryOrderEmailNotification,
+} from "../controllers/order.controller.js";
 
 const router = express.Router();
 
@@ -79,6 +83,8 @@ router.delete(
   "/orders/:orderId/garments/:garmentInstanceId/photos/:photoId",
   deleteOrderGarmentPhotoByAdmin
 );
+router.get("/orders/:orderId/email-notifications", getOrderEmailNotificationLogs);
+router.post("/orders/:orderId/email-notifications/retry", retryOrderEmailNotification);
 
 // Monitoring, Tasks, Collections & Analytics
 router.get("/rider-tasks", listRiderTasksByAdmin);

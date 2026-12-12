@@ -1,8 +1,17 @@
 import Order from "../models/order.model.js";
+import User from "../models/user.model.js";
 import DeliveryPartner from "../models/DeliveryPartner.js";
 import { sendTelegramAlert } from "../services/telegramService.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import { generateOrderPlacedEmail, generateOrderCancelledEmail } from "../utils/orderEmails.js";
+import jwt from "jsonwebtoken";
+import {
+  ORDER_EMAIL_EVENTS,
+  dispatchOrderLifecycleEmailAsync,
+  verifyCancellationFeedbackToken,
+  getOrderEmailNotificationsByOrderId,
+  processOrderLifecycleEmailWithRetry,
+} from "../services/orderEmailNotificationService.js";
 import Coupon from "../models/coupon.model.js";
 import CouponUsage from "../models/couponUsage.model.js";
 import { checkEligibility } from "./coupon.controller.js";
@@ -361,37 +370,30 @@ export const getOrderTracking = async (req, res) => {
 };
 
 
-// Helper to dispatch cancellation email to user via Cloudflare Queue (with background fallback)
-export const dispatchCancellationEmail = async (order, reason = "") => {
-  if (!order || !order.customerEmail) {
-    logger.warn("Cannot dispatch cancellation email: missing customerEmail", {
-      orderId: order?.orderId || order?._id,
-    });
+// Helper to dispatch lifecycle cancellation email asynchronously via Queue/background service
+export const dispatchCancellationEmail = async (order, reason = "", options = {}) => {
+  if (!order?._id) {
+    logger.warn("Cannot dispatch cancellation email: missing order reference");
     return;
   }
 
-  const orderData = sanitizeOrderForQueue(order);
-  const subject = `Important: Your Zusko Order #${orderData.orderId || orderData._id} Has Been Cancelled`;
+  const actor =
+    options.actor ||
+    order.cancellation?.actor ||
+    (order.meta?.cancelledBy === "customer" ? "customer" : "company");
 
-  dispatchJob(
-    emailQueue,
-    "send-order-cancelled-email",
-    { order: orderData, orderMongoId: orderData._id, reason },
-    async (data) => {
-      try {
-        await sendEmail({
-          to: data.order.customerEmail,
-          from: process.env.ORDER_MAIL || process.env.MAIL_FROM,
-          subject,
-          html: generateOrderCancelledEmail(data.order, data.reason),
-        });
-        logger.info(`Order cancellation email sent to ${data.order.customerEmail}`);
-      } catch (emailErr) {
-        logger.error(`Order cancellation email fallback failed: ${emailErr.message}`);
-      }
-    },
-    { jobId: `cancel-email-${orderData.orderId || orderData._id}` }
-  ).catch((err) => logger.error(`Error dispatching cancellation email job: ${err.message}`));
+  const eventType =
+    actor === "customer"
+      ? ORDER_EMAIL_EVENTS.CUSTOMER_CANCELLED
+      : ORDER_EMAIL_EVENTS.ADMIN_CANCELLED;
+
+  return dispatchOrderLifecycleEmailAsync({
+    eventType,
+    orderMongoId: order._id,
+    orderId: order.orderId,
+    actor,
+    reason,
+  });
 };
 
 // =========================================================
@@ -414,7 +416,20 @@ export const cancelOrder = async (req, res) => {
       req.body?.by === "company" ||
       req.body?.by === "admin";
 
-    const reason = req.body?.reason || req.body?.cancellationReason || "";
+    const reason = String(
+      req.body?.adminCancellationReason ||
+        req.body?.reason ||
+        req.body?.cancellationReason ||
+        ""
+    ).trim();
+
+    if (isCompanyCancellation && !reason) {
+      return res.status(400).json({
+        success: false,
+        code: "ADMIN_CANCELLATION_REASON_REQUIRED",
+        message: "Cancellation reason is required when cancelling an order as admin.",
+      });
+    }
 
     // Company/admin can cancel any order globally; customer can only cancel their own order
     const query = isCompanyCancellation
@@ -461,7 +476,9 @@ export const cancelOrder = async (req, res) => {
       }
     }
 
+    const now = new Date();
     order.status = "cancelled";
+    order.cancelledAt = now;
 
     if (!Array.isArray(order.history)) {
       order.history = [];
@@ -473,7 +490,7 @@ export const cancelOrder = async (req, res) => {
 
     order.history.push({
       status: "cancelled",
-      changedAt: new Date(),
+      changedAt: now,
       note,
     });
 
@@ -485,9 +502,24 @@ export const cancelOrder = async (req, res) => {
       order.meta.cancellationReason = reason;
     }
 
-    await order.save();
+    order.cancellation = {
+      actor: isCompanyCancellation ? "admin" : "customer",
+      reason,
+      cancelledAt: now,
+      cancelledByAdminId: isCompanyCancellation ? req.user?._id || null : null,
+      cancelledByAdminName: isCompanyCancellation
+        ? req.user?.name || req.user?.email || "Operations Team"
+        : "",
+      feedbackSubmittedAt: !isCompanyCancellation && reason ? now : null,
+    };
 
-    // Cancel open rider logistics tasks & any uncollected dynamic payment QRs for this order
+    if (isCompanyCancellation) {
+      order.adminCancellationReason = reason;
+    } else if (reason) {
+      order.customerCancellationReason = reason;
+    }
+
+    await order.save({ validateModifiedOnly: true });
     try {
       await RiderOrderTask.updateMany(
         {
@@ -523,16 +555,16 @@ export const cancelOrder = async (req, res) => {
         initiatedAt: new Date(),
       };
 
-      await order.save();
+      await order.save({ validateModifiedOnly: true });
 
       // Process automatic refund via Razorpay API
       await refundPayment(order);
     }
 
-    // CRITICAL: Send cancellation email ONLY when cancelled by company (NOT when user cancels themselves)
-    if (isCompanyCancellation && order.customerEmail) {
-      dispatchCancellationEmail(order, reason);
-    }
+    // Dispatch lifecycle cancellation email asynchronously for both company/admin and customer cancellations
+    dispatchCancellationEmail(order, reason, {
+      actor: isCompanyCancellation ? "admin" : "customer",
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
@@ -578,10 +610,14 @@ export const updateOrderStatus = async (req, res) => {
       });
     }
 
-    // If company changes status to cancelled, route to cancellation handler (which triggers email + refund)
+    // If company changes status to cancelled, route to cancellation handler (which enforces reason, refund + email)
     if (status === "cancelled") {
       req.body.cancelledBy = "company";
-      req.body.reason = reason || note;
+      req.body.reason =
+        req.body?.adminCancellationReason ||
+        req.body?.reason ||
+        req.body?.cancellationReason ||
+        "";
       return cancelOrder(req, res);
     }
 
@@ -593,18 +629,32 @@ export const updateOrderStatus = async (req, res) => {
       });
     }
 
+    const now = new Date();
     order.status = status;
+    if (status === "completed") {
+      order.deliveredAt = order.deliveredAt || now;
+      order.completedAt = order.completedAt || now;
+    }
     if (!Array.isArray(order.history)) {
       order.history = [];
     }
     order.history.push({
       status,
-      changedAt: new Date(),
+      changedAt: now,
       note: note || `Status updated to ${status} by admin`,
     });
 
-    await order.save();
+    await order.save({ validateModifiedOnly: true });
     await delCache(`tracking:${req.params.id}`);
+
+    if (status === "completed") {
+      dispatchOrderLifecycleEmailAsync({
+        eventType: ORDER_EMAIL_EVENTS.ORDER_DELIVERED,
+        orderMongoId: order._id,
+        orderId: order.orderId,
+        actor: "admin",
+      }).catch(() => {});
+    }
 
     return res.status(200).json({
       success: true,
@@ -1826,5 +1876,205 @@ export const getDeliveryEstimate = async (
         error.message ||
         "Unable to calculate delivery charge",
     });
+  }
+};
+
+// =========================================================
+// CUSTOMER CANCELLATION FEEDBACK (EMAIL CTA OR AUTHENTICATED USER)
+// =========================================================
+async function authorizeCancellationFeedbackRequest(req, order) {
+  const rawToken = String(req.query?.token || req.body?.token || "").trim();
+  if (rawToken && verifyCancellationFeedbackToken(order, rawToken)) {
+    return { authorized: true, via: "token" };
+  }
+
+  const authHeader = req.header("Authorization");
+  if (!authHeader) return { authorized: false };
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.split(" ")[1] : authHeader;
+  if (!bearer) return { authorized: false };
+
+  try {
+    const decoded = jwt.verify(bearer, process.env.JWT_SECRET);
+    const user = await User.findById(decoded.id).select("_id phone role").lean();
+    if (!user) return { authorized: false };
+    const ownsByCustomerId =
+      order.customerId && String(order.customerId) === String(user._id);
+    const ownsByPhone =
+      user.phone && order.customerPhone && String(order.customerPhone) === String(user.phone);
+    if (ownsByCustomerId || ownsByPhone || user.role === "admin") {
+      return { authorized: true, via: "jwt", user };
+    }
+  } catch {
+    return { authorized: false };
+  }
+  return { authorized: false };
+}
+
+export const getCancellationFeedbackInfo = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid order ID format" });
+    }
+    const order = await Order.findById(req.params.id)
+      .select("orderId customerId customerPhone customerName total status cancelledAt cancellation customerCancellationReason meta")
+      .lean();
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Order not found" });
+    }
+
+    const auth = await authorizeCancellationFeedbackRequest(req, order);
+    if (!auth.authorized) {
+      return res.status(401).json({ success: false, message: "Unauthorized feedback link or session" });
+    }
+
+    const existingReason =
+      order.customerCancellationReason ||
+      (order.cancellation?.actor === "customer" ? order.cancellation?.reason : "") ||
+      "";
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        orderId: order.orderId,
+        status: order.status,
+        total: order.total,
+        cancelledAt: order.cancellation?.cancelledAt || order.cancelledAt || null,
+        existingReason,
+        alreadySubmitted: Boolean(order.cancellation?.feedbackSubmittedAt || existingReason),
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const submitCancellationFeedback = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid order ID format" });
+    }
+    const reason = String(req.body?.reason || req.body?.feedback || "").trim();
+    if (!reason) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select or enter a cancellation reason.",
+      });
+    }
+
+    const order = await Order.findById(req.params.id);
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Order not found" });
+    }
+
+    const auth = await authorizeCancellationFeedbackRequest(req, order);
+    if (!auth.authorized) {
+      return res.status(401).json({ success: false, message: "Unauthorized feedback link or session" });
+    }
+
+    if (String(order.status || "").toLowerCase() !== "cancelled") {
+      return res.status(400).json({
+        success: false,
+        message: "Cancellation feedback can only be submitted for cancelled orders.",
+      });
+    }
+
+    const now = new Date();
+    order.customerCancellationReason = reason;
+    order.cancellation = {
+      ...(order.cancellation?.toObject?.() || order.cancellation || {}),
+      actor: order.cancellation?.actor || "customer",
+      reason,
+      feedbackSubmittedAt: now,
+    };
+    order.meta = {
+      ...(order.meta?.toObject?.() || order.meta || {}),
+      cancellationReason: reason,
+    };
+    await order.save();
+    await delCache(`tracking:${req.params.id}`);
+
+    return res.status(200).json({
+      success: true,
+      message: "Thank you for sharing your feedback! We will use it to improve ZUSKO.",
+      data: {
+        orderId: order.orderId,
+        reason,
+        feedbackSubmittedAt: now,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// =========================================================
+// ADMIN: ORDER EMAIL LOGS & SAFE RETRY
+// =========================================================
+export const getOrderEmailNotificationLogs = async (req, res) => {
+  try {
+    const orderIdParam = req.params.orderId || req.params.id;
+    const { order, notifications } = await getOrderEmailNotificationsByOrderId(orderIdParam);
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Order not found" });
+    }
+    return res.status(200).json({
+      success: true,
+      data: {
+        orderId: order.orderId,
+        status: order.status,
+        notifications,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const retryOrderEmailNotification = async (req, res) => {
+  try {
+    const orderIdParam = req.params.orderId || req.params.id;
+    const { order } = await getOrderEmailNotificationsByOrderId(orderIdParam);
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Order not found" });
+    }
+
+    let eventType = req.body?.eventType;
+    if (!eventType) {
+      if (String(order.status || "").toLowerCase() === "completed") {
+        eventType = ORDER_EMAIL_EVENTS.ORDER_DELIVERED;
+      } else if (String(order.status || "").toLowerCase() === "cancelled") {
+        const actor = order.cancellation?.actor || "admin";
+        eventType =
+          actor === "customer"
+            ? ORDER_EMAIL_EVENTS.CUSTOMER_CANCELLED
+            : ORDER_EMAIL_EVENTS.ADMIN_CANCELLED;
+      }
+    }
+
+    if (!eventType) {
+      return res.status(400).json({
+        success: false,
+        message: "Order has not reached a terminal email lifecycle state (completed/cancelled).",
+      });
+    }
+
+    const result = await processOrderLifecycleEmailWithRetry({
+      eventType,
+      orderMongoId: order._id,
+      actor: req.user?.role || "admin",
+      forceRetry: true,
+    });
+
+    return res.status(200).json({
+      success: Boolean(result?.success),
+      message: result?.skipped
+        ? `Email notification status: ${result.reason}`
+        : result?.success
+          ? "Lifecycle email dispatched successfully"
+          : "Email dispatch attempt failed",
+      data: result,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };

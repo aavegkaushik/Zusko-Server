@@ -2,6 +2,10 @@ import Order from "../models/order.model.js";
 import logger from "../utils/logger.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import {
+  ORDER_EMAIL_EVENTS,
+  processOrderLifecycleEmailOnce,
+} from "./orderEmailNotificationService.js";
+import {
   generateOrderPlacedEmail,
   generateOrderCancelledEmail,
   generateCareerApplicationEmail,
@@ -93,26 +97,43 @@ export async function executeQueueJob(queueName, messageBody = {}, meta = {}) {
       return { sent: true, to, messageId: res?.messageId };
     }
 
-    case "send-order-cancelled-email": {
-      const order = await resolveOrderSnapshot(data.order, data.orderMongoId);
-      const to = order?.customerEmail || data.to;
-      if (!to) {
-        logger.warn("[Queue:Email] Skipping send-order-cancelled-email: missing customerEmail");
-        return { skipped: true, reason: "missing_recipient" };
-      }
-      const subject = `Important: Your Zusko Order #${order?.orderId || order?._id} Has Been Cancelled`;
-      const html = generateOrderCancelledEmail(order, data.reason || "");
+    case "send-order-delivered-email": {
       if (dryRun) {
-        logger.info(`[Queue:Email][DryRun] Would send cancellation email to ${to}`);
-        return { sent: true, dryRun: true, to, subject };
+        logger.info(`[Queue:Email][DryRun] Would process delivered email for order ${data.orderId || data.orderMongoId}`);
+        return { sent: true, dryRun: true };
       }
-      const res = await sendEmail({
-        to,
-        from: process.env.ORDER_MAIL || process.env.MAIL_FROM,
-        subject,
-        html,
+      const result = await processOrderLifecycleEmailOnce({
+        eventType: ORDER_EMAIL_EVENTS.ORDER_DELIVERED,
+        orderMongoId: data.orderMongoId || data.order?._id,
+        actor: data.actor || "system",
       });
-      return { sent: true, to, messageId: res?.messageId };
+      if (!result.success && result.retryable && result.error) {
+        throw result.error;
+      }
+      return result;
+    }
+
+    case "send-order-cancelled-email": {
+      if (dryRun) {
+        logger.info(`[Queue:Email][DryRun] Would process cancellation email for order ${data.orderId || data.orderMongoId}`);
+        return { sent: true, dryRun: true };
+      }
+      const actor = data.actor || data.eventType === ORDER_EMAIL_EVENTS.CUSTOMER_CANCELLED ? "customer" : "company";
+      const eventType =
+        data.eventType ||
+        (actor === "customer"
+          ? ORDER_EMAIL_EVENTS.CUSTOMER_CANCELLED
+          : ORDER_EMAIL_EVENTS.ADMIN_CANCELLED);
+      const result = await processOrderLifecycleEmailOnce({
+        eventType,
+        orderMongoId: data.orderMongoId || data.order?._id,
+        actor: data.actor || actor,
+        reason: data.reason || "",
+      });
+      if (!result.success && result.retryable && result.error) {
+        throw result.error;
+      }
+      return result;
     }
 
     case "send-career-application-email": {

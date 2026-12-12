@@ -9,6 +9,10 @@ import {
   rateOrder,
   createOrder,
   getDeliveryEstimate,
+  getCancellationFeedbackInfo,
+  submitCancellationFeedback,
+  getOrderEmailNotificationLogs,
+  retryOrderEmailNotification,
 } from "../controllers/order.controller.js";
 
 import { protect, verifyAdmin } from "../middleware/auth.middleware.js";
@@ -23,6 +27,10 @@ router.get("/history", protect, getOrderHistory);
 router.post("/delivery-estimate", protect, getDeliveryEstimate);
 router.post("/create", protect, createOrder);
 
+// Customer cancellation feedback (supports JWT OR signed HMAC token from email)
+router.get("/:id/cancellation-feedback", getCancellationFeedbackInfo);
+router.post("/:id/cancellation-feedback", submitCancellationFeedback);
+
 // Single Order Operations
 router.get("/:id", protect, getOrderTracking);
 router.get("/:id/tracking", protect, getOrderTracking);
@@ -33,5 +41,7 @@ router.post("/:id/rate", protect, rateOrder);
 router.patch("/:id/company-cancel", protect, verifyAdmin, cancelOrderByCompany);
 router.patch("/:id/admin-cancel", protect, verifyAdmin, cancelOrderByCompany);
 router.patch("/:id/status", protect, verifyAdmin, updateOrderStatus);
+router.get("/:id/email-notifications", protect, verifyAdmin, getOrderEmailNotificationLogs);
+router.post("/:id/email-notifications/retry", protect, verifyAdmin, retryOrderEmailNotification);
 
 export default router;

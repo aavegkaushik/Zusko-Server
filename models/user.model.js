@@ -94,6 +94,12 @@ const userSchema = new mongoose.Schema(
       default: false,
     },
 
+    role: {
+      type: String,
+      enum: ["user", "admin", "vendor", "superadmin"],
+      default: "user",
+    },
+
     // isEmailVerified: {
     //   type: Boolean,
     //   default: false,

@@ -344,6 +344,11 @@ customSlotFee: {
     },
     estimatedDelivery: Date,
     invoiceUrl: String,
+    invoiceNumber: { type: String, default: "" },
+    invoiceFileName: { type: String, default: "" },
+    invoiceCloudinaryPublicId: { type: String, default: "" },
+    invoiceGeneratedAt: { type: Date, default: null },
+    invoiceFinalizedAt: { type: Date, default: null },
 
     // Razorpay QR metadata (shared with Vendor Backend Order schema)
     qrId: { type: String, unique: true, sparse: true, index: true },
@@ -364,6 +369,24 @@ customSlotFee: {
     pickedAt: { type: Date },
     pickedUpAt: { type: Date },
     deliveredAt: { type: Date },
+    completedAt: { type: Date },
+    cancelledAt: { type: Date },
+    adminCancellationReason: { type: String, default: "" },
+    customerCancellationReason: { type: String, default: "" },
+    cancellation: {
+      actor: {
+        type: String,
+        enum: ["customer", "admin", "company", null],
+        default: null,
+      },
+      actorId: {
+        type: Schema.Types.ObjectId,
+        default: null,
+      },
+      reason: { type: String, default: "" },
+      cancelledAt: { type: Date, default: null },
+      feedbackSubmittedAt: { type: Date, default: null },
+    },
 
     pickupInspection: {
       status: {

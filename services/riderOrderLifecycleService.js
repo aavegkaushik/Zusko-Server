@@ -10,6 +10,10 @@ import { ensureLinkedDeliveryPartner } from "./riderPartnerBridge.js";
 import { emitLogisticsEvent } from "../socket/riderSocket.js";
 import { isOrderCopEligible } from "./riderPaymentService.js";
 import { assertOrderReadyForPickupCompletion } from "./garmentInspectionService.js";
+import {
+  ORDER_EMAIL_EVENTS,
+  dispatchOrderLifecycleEmailAsync,
+} from "./orderEmailNotificationService.js";
 
 function createHttpError(statusCode, code, message, details = null) {
   const err = new Error(message);
@@ -555,6 +559,15 @@ export async function transitionTaskComplete({
     delCache(`tracking:${String(order._id)}`),
     delCachePattern("orders:*"),
   ]);
+
+  if (existing.operationType === "DELIVERY") {
+    dispatchOrderLifecycleEmailAsync({
+      eventType: ORDER_EMAIL_EVENTS.ORDER_DELIVERED,
+      orderMongoId: order._id,
+      orderId: order.orderId,
+      actor: "rider",
+    }).catch(() => {});
+  }
 
   await syncRiderAvailabilityAfterTaskChange(rider);
   await refreshAssignmentLifecycle(updatedTask.assignmentId);
